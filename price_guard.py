@@ -2,7 +2,7 @@
 # Research/alerts only; never places orders.
 from __future__ import annotations
 
-PRICE_GUARD_LIMIT_PCT = 0.5  # balanced: max distance between entry and live mid price, in percent
+PRICE_GUARD_LIMIT_PCT = 0.0001  # TEST ONLY: forces the band to reject. Do not merge.
 
 
 def check_entry_band(side, entry, live_price, limit_pct=PRICE_GUARD_LIMIT_PCT):
