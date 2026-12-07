@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "نوع اجرا (engines_test = تست اتصال موتورها، list_models = فهرست و تست مدل‌های Gemini)"
+        description: "نوع اجرا (engines_test = تست اتصال موتورها، list_models = فهرست مدل‌های Gemini)"
         type: choice
         default: run
         options: [run, ntfy_test, engines_test, list_models]
@@ -19,7 +19,7 @@ on:
         default: "30"
         options: ["10", "20", "30", "40", "50", "60"]
       plan:
-        description: "پلن اجرا (NORMAL = کم‌هزینه، VIP = دقیق‌تر/هزینه بیشتر)"
+        description: "پلن اجرا (NORMAL = کم‌هزینه، VIP = دقیق‌تر)"
         type: choice
         default: NORMAL
         options: [NORMAL, VIP]
@@ -35,15 +35,28 @@ jobs:
   signal:
     runs-on: ubuntu-latest
     timeout-minutes: 150
+    # Model rule for Claude and Grok only (see the picker step):
+    # VIP: the first CALL_LIMIT signal runs per engine per Tehran day use the strong model, then the cheap one.
+    # NORMAL: always the cheap model.
+    # Claude: claude-haiku-5-5 only. Grok: grok-4.20-multi-agent only.
+    # Gemini: DEEP = gemini-3.8-flash (main), QUICK = gemini-3.5-flash-lite (helper), both plans.
+    env:
+      STRONG_CLAUDE: ${{ vars.TA_STRONG_CLAUDE_MODEL || 'claude-haiku-5-5' }}
+      CHEAP_CLAUDE: ${{ vars.TA_MODEL_NORMAL_ANTHROPIC_DEEP || 'claude-haiku-5-5' }}
+      STRONG_GROK: ${{ vars.TA_MODEL_VIP_XAI_DEEP || 'grok-4.20-multi-agent' }}
+      CHEAP_GROK: ${{ vars.TA_MODEL_NORMAL_XAI_DEEP || 'grok-4.20-multi-agent' }}
+      CALL_LIMIT: "5"
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
-      # Independent weekly gate: runs BEFORE dependencies and before any model call.
-      # Only the FX/gold assets are gated here; crypto and ALL go straight through.
-      - name: Weekly FX/gold session gate
+      - name: Tehran date
+        id: date
+        run: echo "today=$(TZ=Asia/Tehran date +%F)" >> "$GITHUB_OUTPUT"
+
+      - name: Weekly session gate (FX, gold, indices)
         id: gate
         if: ${{ github.event.inputs.mode == 'run' && github.event.inputs.asset != 'ALL' }}
         env:
@@ -53,13 +66,14 @@ jobs:
         run: |
           python - <<'EOF'
           import os
-          from market_hours import forex_session
+          from market_hours import forex_session, index_session
           asset = os.environ.get('TA_ASSET', 'GOLD').upper()
-          gated = {'GOLD', 'XAUT', 'GBPUSD', 'EURUSD'} - {'XAUT'}
-          if asset not in gated:
-              is_open, msg = True, ''
-          else:
+          if asset in {'GOLD', 'GBPUSD', 'EURUSD'}:
               is_open, msg = forex_session()
+          elif asset in {'NASDAQ', 'DOW'}:
+              is_open, msg = index_session()
+          else:
+              is_open, msg = True, ''
           with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
               out.write('open=' + ('true' if is_open else 'false') + '\n')
           print(('OPEN ' if is_open else 'CLOSED ') + asset + ': ' + msg)
@@ -76,12 +90,61 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Restore VIP call counter (today, Tehran)
+        id: counter_restore
+        if: ${{ github.event.inputs.mode == 'run' && github.event.inputs.plan == 'VIP' && steps.gate.outputs.open != 'false' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ta-calls.json
+          key: ta-calls-VIP-${{ steps.date.outputs.today }}-${{ github.run_id }}
+          restore-keys: |
+            ta-calls-VIP-${{ steps.date.outputs.today }}-
+
       - name: Test ntfy
         if: ${{ github.event.inputs.mode == 'ntfy_test' }}
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           NTFY_SERVER: ${{ vars.NTFY_SERVER }}
         run: python run_signal.py --test-ntfy
+
+      - name: Pick Claude and Grok models for this run
+        id: pick
+        if: ${{ (github.event.inputs.mode == 'run' || github.event.inputs.mode == 'engines_test') && steps.gate.outputs.open != 'false' }}
+        env:
+          CALLS_PATH: ${{ runner.temp }}/ta-calls.json
+          TA_PLAN_NOW: ${{ github.event.inputs.plan || 'NORMAL' }}
+        run: |
+          python - <<'EOF'
+          import json, os
+          path = os.environ['CALLS_PATH']
+          plan = os.environ['TA_PLAN_NOW']
+          limit = int(os.environ['CALL_LIMIT'])
+          counts = {}
+          if os.path.exists(path):
+              with open(path) as f:
+                  counts = json.load(f)
+
+          def choose(engine, strong, cheap):
+              if plan == 'VIP' and int(counts.get(engine, 0)) < limit:
+                  return strong
+              return cheap
+
+          claude = choose('claude', os.environ['STRONG_CLAUDE'], os.environ['CHEAP_CLAUDE'])
+          grok = choose('grok', os.environ['STRONG_GROK'], os.environ['CHEAP_GROK'])
+          values = {
+              f'TA_MODEL_{plan}_ANTHROPIC_DEEP': claude,
+              f'TA_MODEL_{plan}_ANTHROPIC_QUICK': claude,
+              f'TA_MODEL_{plan}_XAI_DEEP': grok,
+              f'TA_MODEL_{plan}_XAI_QUICK': grok,
+              'TA_CLAUDE_MODEL': claude,
+              'TA_CLAUDE_QUICK_MODEL': claude,
+              'TA_GROK_MODEL': grok,
+          }
+          with open(os.environ['GITHUB_ENV'], 'a') as out:
+              for key, value in values.items():
+                  out.write(f'{key}={value}\n')
+          print(f"{plan}: claude={claude} (calls so far {counts.get('claude', 0)}) | grok={grok} (calls so far {counts.get('grok', 0)})")
+          EOF
 
       - name: Test all engines (one tiny request each)
         if: ${{ github.event.inputs.mode == 'engines_test' }}
@@ -98,14 +161,12 @@ jobs:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           NTFY_SERVER: ${{ vars.NTFY_SERVER }}
           TA_PLAN: ${{ github.event.inputs.plan || 'NORMAL' }}
-          TA_SIGNAL_WINDOW_MINUTES: ${{ github.event.inputs.minutes || '30' }}
-          TA_CLAUDE_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_CLAUDE_VIP_MODEL || vars.TA_CLAUDE_MODEL || 'claude-sonnet-5')) || (vars.TA_CLAUDE_NORMAL_MODEL || vars.TA_CLAUDE_QUICK_MODEL || 'claude-haiku-4-5') }}
-          TA_CLAUDE_QUICK_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_CLAUDE_VIP_QUICK_MODEL || vars.TA_CLAUDE_QUICK_MODEL || 'claude-haiku-4-5')) || (vars.TA_CLAUDE_NORMAL_QUICK_MODEL || vars.TA_CLAUDE_QUICK_MODEL || 'claude-haiku-4-5') }}
-          TA_GROK_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_GROK_VIP_MODEL || vars.TA_GROK_MODEL || 'grok-4')) || (vars.TA_GROK_NORMAL_MODEL || vars.TA_GROK_MODEL || 'grok-4') }}
-          TA_GEMINI_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_GEMINI_VIP_MODEL || vars.TA_GEMINI_MODEL || 'gemini-3-flash-preview-thinking')) || (vars.TA_GEMINI_NORMAL_MODEL || vars.TA_GEMINI_QUICK_MODEL || 'gemini-3-flash-preview') }}
-          TA_GEMINI_QUICK_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_GEMINI_VIP_QUICK_MODEL || vars.TA_GEMINI_QUICK_MODEL || 'gemini-3-flash-preview')) || (vars.TA_GEMINI_NORMAL_QUICK_MODEL || vars.TA_GEMINI_QUICK_MODEL || 'gemini-3-flash-preview') }}
-          TA_OPENAI_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_OPENAI_VIP_MODEL || vars.TA_OPENAI_MODEL || 'gpt-5')) || (vars.TA_OPENAI_NORMAL_MODEL || vars.TA_OPENAI_QUICK_MODEL || 'gpt-5-mini') }}
-          TA_OPENAI_QUICK_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_OPENAI_VIP_QUICK_MODEL || vars.TA_OPENAI_QUICK_MODEL || 'gpt-5-mini')) || (vars.TA_OPENAI_NORMAL_QUICK_MODEL || vars.TA_OPENAI_QUICK_MODEL || 'gpt-5-mini') }}
+
+          # Claude and Grok models come from the picker step (GITHUB_ENV).
+          TA_GEMINI_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_GOOGLE_DEEP || 'gemini-3.8-flash')) || (vars.TA_MODEL_NORMAL_GOOGLE_DEEP || 'gemini-3.8-flash') }}
+          TA_GEMINI_QUICK_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_GOOGLE_QUICK || 'gemini-3.5-flash-lite')) || (vars.TA_MODEL_NORMAL_GOOGLE_QUICK || 'gemini-3.5-flash-lite') }}
+          TA_OPENAI_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_OPENAI_DEEP || 'gpt-5-mini')) || (vars.TA_MODEL_NORMAL_OPENAI_DEEP || 'gpt-5-mini') }}
+          TA_OPENAI_QUICK_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_OPENAI_QUICK || 'gpt-5-mini')) || (vars.TA_MODEL_NORMAL_OPENAI_QUICK || 'gpt-5-mini') }}
         run: python run_signal.py --test-engines
 
       - name: List and probe Gemini models on the gateway
@@ -120,7 +181,7 @@ jobs:
         run: python run_signal.py --list-models
 
       - name: Run analysis and publish signal plus AI report
-        if: ${{ github.event.inputs.mode != 'ntfy_test' && github.event.inputs.mode != 'engines_test' && github.event.inputs.mode != 'list_models' && steps.gate.outputs.open != 'false' }}
+        if: ${{ github.event.inputs.mode == 'run' && steps.gate.outputs.open != 'false' }}
         env:
           PYTHONUNBUFFERED: "1"
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -135,20 +196,103 @@ jobs:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           NTFY_SERVER: ${{ vars.NTFY_SERVER }}
           TA_ASSET: ${{ github.event.inputs.asset || 'GOLD' }}
-          # timeframe input removed from UI: strategy internals decide micro/meso checks; stable base stays 30m.
-          TA_TIMEFRAME: "30m"
+
+          # plan and window
           TA_PLAN: ${{ github.event.inputs.plan || 'NORMAL' }}
           TA_SIGNAL_WINDOW_MINUTES: ${{ github.event.inputs.minutes || '30' }}
+          TA_TIMEFRAME: "30m"
+          TA_TIMEFRAMES: "30m"
+
+          # budget per cycle (toman): VIP up to 150,000 and NORMAL up to 60,000
+          # NOTE: run_signal.py does not enforce these yet; they are informational for now.
+          TA_MAX_CYCLE_COST_TOMAN_NORMAL: ${{ vars.TA_MAX_CYCLE_COST_TOMAN_NORMAL || '60000' }}
+          TA_MAX_CYCLE_COST_TOMAN_VIP: ${{ vars.TA_MAX_CYCLE_COST_TOMAN_VIP || '150000' }}
+          TA_AUTO_TUNE_COSTS: "1"
+          TA_BACKTEST_PASSES_NORMAL: "1"
+          TA_BACKTEST_PASSES_VIP: "1"
+          TA_USAGE_CSV_PATH: ${{ vars.TA_USAGE_CSV_PATH || '/tmp/ta_usage.csv' }}
+          TA_EMIT_REAL_COST_IN_SIGNAL: "1"
+
+          # smarter profile: one debate round and one risk round
           TA_STATELESS: "1"
-          TA_CLAUDE_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_CLAUDE_VIP_MODEL || vars.TA_CLAUDE_MODEL || 'claude-sonnet-5')) || (vars.TA_CLAUDE_NORMAL_MODEL || vars.TA_CLAUDE_QUICK_MODEL || 'claude-haiku-4-5') }}
-          TA_CLAUDE_QUICK_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_CLAUDE_VIP_QUICK_MODEL || vars.TA_CLAUDE_QUICK_MODEL || 'claude-haiku-4-5')) || (vars.TA_CLAUDE_NORMAL_QUICK_MODEL || vars.TA_CLAUDE_QUICK_MODEL || 'claude-haiku-4-5') }}
-          TA_GROK_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_GROK_VIP_MODEL || vars.TA_GROK_MODEL || 'grok-4')) || (vars.TA_GROK_NORMAL_MODEL || vars.TA_GROK_MODEL || 'grok-4') }}
-          TA_GEMINI_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_GEMINI_VIP_MODEL || vars.TA_GEMINI_MODEL || 'gemini-3-flash-preview-thinking')) || (vars.TA_GEMINI_NORMAL_MODEL || vars.TA_GEMINI_QUICK_MODEL || 'gemini-3-flash-preview') }}
-          TA_GEMINI_QUICK_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_GEMINI_VIP_QUICK_MODEL || vars.TA_GEMINI_QUICK_MODEL || 'gemini-3-flash-preview')) || (vars.TA_GEMINI_NORMAL_QUICK_MODEL || vars.TA_GEMINI_QUICK_MODEL || 'gemini-3-flash-preview') }}
-          TA_OPENAI_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_OPENAI_VIP_MODEL || vars.TA_OPENAI_MODEL || 'gpt-5')) || (vars.TA_OPENAI_NORMAL_MODEL || vars.TA_OPENAI_QUICK_MODEL || 'gpt-5-mini') }}
-          TA_OPENAI_QUICK_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_OPENAI_VIP_QUICK_MODEL || vars.TA_OPENAI_QUICK_MODEL || 'gpt-5-mini')) || (vars.TA_OPENAI_NORMAL_QUICK_MODEL || vars.TA_OPENAI_QUICK_MODEL || 'gpt-5-mini') }}
+          TA_FORCE_PLAN_MODELS: "1"
           TA_DEBATE_ROUNDS: "1"
           TA_RISK_ROUNDS: "1"
+          TA_UNIFIED_CYCLE: "1"
+          TA_PARALLEL_TIMEFRAMES: "1"
+          TA_PARALLEL_AGENTS: "1"
+          TA_PARALLEL_ENGINES: "1"
+          TA_ENGINE_WORKERS: "2"
+          # a failing engine no longer stops the whole signal
+          TA_REQUIRE_ALL_ENGINES: "0"
+          TA_RUN_ALL: "1"
+
+          # X context optional (won't fail when token missing)
+          TA_ENABLE_X_CONTEXT: "1"
+          TA_X_LIMIT: "8"
+          TA_X_APPEND_SOCIAL_ANALYST: "0"
+          X_BEARER_TOKEN: ${{ secrets.X_BEARER_TOKEN }}
+
+          # provider set
+          TA_ALLOWED_PROVIDERS_NORMAL: ${{ vars.TA_ALLOWED_PROVIDERS_NORMAL || 'anthropic,xai,google,openai' }}
+          TA_ALLOWED_PROVIDERS_VIP: ${{ vars.TA_ALLOWED_PROVIDERS_VIP || 'anthropic,xai,google,openai' }}
+
+          # Gemini and OpenAI: fixed model per plan (Claude and Grok come from the picker step)
+          # Gemini DEEP = main (3.8 flash), QUICK = helper (3.5 flash lite)
+          TA_MODEL_NORMAL_GOOGLE_DEEP: ${{ vars.TA_MODEL_NORMAL_GOOGLE_DEEP || 'gemini-3.8-flash' }}
+          TA_MODEL_NORMAL_GOOGLE_QUICK: ${{ vars.TA_MODEL_NORMAL_GOOGLE_QUICK || 'gemini-3.5-flash-lite' }}
+          TA_MODEL_NORMAL_OPENAI_DEEP: ${{ vars.TA_MODEL_NORMAL_OPENAI_DEEP || 'gpt-5-mini' }}
+          TA_MODEL_NORMAL_OPENAI_QUICK: ${{ vars.TA_MODEL_NORMAL_OPENAI_QUICK || 'gpt-5-mini' }}
+
+          TA_MODEL_VIP_GOOGLE_DEEP: ${{ vars.TA_MODEL_VIP_GOOGLE_DEEP || 'gemini-3.8-flash' }}
+          TA_MODEL_VIP_GOOGLE_QUICK: ${{ vars.TA_MODEL_VIP_GOOGLE_QUICK || 'gemini-3.5-flash-lite' }}
+          TA_MODEL_VIP_OPENAI_DEEP: ${{ vars.TA_MODEL_VIP_OPENAI_DEEP || 'gpt-5-mini' }}
+          TA_MODEL_VIP_OPENAI_QUICK: ${{ vars.TA_MODEL_VIP_OPENAI_QUICK || 'gpt-5-mini' }}
+
+          TA_GEMINI_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_GOOGLE_DEEP || 'gemini-3.8-flash')) || (vars.TA_MODEL_NORMAL_GOOGLE_DEEP || 'gemini-3.8-flash') }}
+          TA_GEMINI_QUICK_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_GOOGLE_QUICK || 'gemini-3.5-flash-lite')) || (vars.TA_MODEL_NORMAL_GOOGLE_QUICK || 'gemini-3.5-flash-lite') }}
+          TA_OPENAI_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_OPENAI_DEEP || 'gpt-5-mini')) || (vars.TA_MODEL_NORMAL_OPENAI_DEEP || 'gpt-5-mini') }}
+          TA_OPENAI_QUICK_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_OPENAI_QUICK || 'gpt-5-mini')) || (vars.TA_MODEL_NORMAL_OPENAI_QUICK || 'gpt-5-mini') }}
+
           TRADINGAGENTS_OUTPUT_LANGUAGE: Persian
           TRADINGAGENTS_NO_UPDATE_CHECK: "1"
-        run: python asset_runner.py
+        run: |
+          if [ "$TA_ASSET" = "ALL" ]; then export TA_ASSET=ALL_LIST; fi
+          case "$TA_ASSET" in
+            ALL_*) python asset_runner.py ;;
+            *) python run_signal.py ;;
+          esac
+
+      - name: Count this run for the VIP switch (per engine, Tehran day)
+        id: counter_update
+        if: ${{ always() && github.event.inputs.mode == 'run' && github.event.inputs.plan == 'VIP' && steps.gate.outputs.open != 'false' }}
+        env:
+          CALLS_PATH: ${{ runner.temp }}/ta-calls.json
+          TA_ASSET: ${{ github.event.inputs.asset || 'GOLD' }}
+        run: |
+          python - <<'EOF'
+          import json, os
+          from asset_runner import GROUPS
+          path = os.environ['CALLS_PATH']
+          asset = os.environ['TA_ASSET'].upper()
+          if asset == 'ALL':
+              asset = 'ALL_LIST'
+          members = GROUPS.get(asset, [asset])
+          counts = {}
+          if os.path.exists(path):
+              with open(path) as f:
+                  counts = json.load(f)
+          for engine in ('claude', 'grok'):
+              counts[engine] = int(counts.get(engine, 0)) + len(members)
+          with open(path, 'w') as f:
+              json.dump(counts, f)
+          print(f'counted {len(members)} asset(s) -> {counts}')
+          EOF
+
+      - name: Save VIP call counter
+        if: ${{ always() && github.event.inputs.mode == 'run' && github.event.inputs.plan == 'VIP' && steps.gate.outputs.open != 'false' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ta-calls.json
+          key: ta-calls-VIP-${{ steps.date.outputs.today }}-${{ github.run_id }}
