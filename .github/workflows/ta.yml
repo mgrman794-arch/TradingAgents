@@ -37,16 +37,15 @@ jobs:
     timeout-minutes: 150
     # One definition of every model, used by all steps below. Repo Variables named TA_MODEL_* or TA_GROK_* are NOT read.
     # Claude: claude-haiku-5-5 only.
-    # Grok: grok-4.3. Daily budget (Tehran): NORMAL 2 engine runs, VIP 4, enforced in run_signal.py.
-    # Gemini: DEEP gemini-3.8-flash, QUICK gemini-3.5-flash-lite. OpenAI (TEST): glm-5.3-flash.
+    # Gemini: DEEP gemini-3.8-flash, QUICK gemini-3.5-flash-lite. OpenAI: gpt-5-mini.
+    # Grok: removed from both plans.
     env:
       TA_CLAUDE_MODEL: claude-haiku-5-5
       TA_CLAUDE_QUICK_MODEL: claude-haiku-5-5
-      TA_GROK_MODEL: grok-4.3
       TA_GEMINI_MODEL: gemini-3.8-flash
       TA_GEMINI_QUICK_MODEL: gemini-3.5-flash-lite
-      TA_OPENAI_MODEL: glm-5.3-flash
-      TA_OPENAI_QUICK_MODEL: glm-5.3-flash
+      TA_OPENAI_MODEL: gpt-5-mini
+      TA_OPENAI_QUICK_MODEL: gpt-5-mini
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -98,7 +97,6 @@ jobs:
         env:
           PYTHONUNBUFFERED: "1"
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          XAI_API_KEY: ${{ secrets.ONE_XAI_API_KEY }}
           GOOGLE_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           ONE_XAI_BASE_URL: ${{ vars.ONE_XAI_BASE_URL }}
@@ -115,27 +113,16 @@ jobs:
         env:
           PYTHONUNBUFFERED: "1"
           GOOGLE_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          XAI_API_KEY: ${{ secrets.ONE_XAI_API_KEY }}
           ONE_XAI_BASE_URL: ${{ vars.ONE_XAI_BASE_URL }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           NTFY_SERVER: ${{ vars.NTFY_SERVER }}
         run: python run_signal.py --list-models
-
-      # Grok call counter for today (Tehran). A new cache entry is saved after each run and the newest one is restored.
-      - name: Restore Grok usage counter
-        if: ${{ github.event.inputs.mode == 'run' && steps.gate.outputs.open != 'false' }}
-        uses: actions/cache/restore@v4
-        with:
-          path: grok_usage.json
-          key: grok-usage-${{ github.run_id }}
-          restore-keys: grok-usage-
 
       - name: Run analysis and publish signal card
         if: ${{ github.event.inputs.mode != 'ntfy_test' && github.event.inputs.mode != 'engines_test' && github.event.inputs.mode != 'list_models' && steps.gate.outputs.open != 'false' }}
         env:
           PYTHONUNBUFFERED: "1"
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          XAI_API_KEY: ${{ secrets.ONE_XAI_API_KEY }}
           GOOGLE_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           ONE_XAI_BASE_URL: ${{ vars.ONE_XAI_BASE_URL }}
@@ -170,15 +157,8 @@ jobs:
           TA_X_LIMIT: "8"
           TA_X_APPEND_SOCIAL_ANALYST: "0"
           X_BEARER_TOKEN: ${{ secrets.X_BEARER_TOKEN }}
-          TA_ALLOWED_PROVIDERS_NORMAL: ${{ vars.TA_ALLOWED_PROVIDERS_NORMAL || 'anthropic,xai,google,openai' }}
-          TA_ALLOWED_PROVIDERS_VIP: ${{ vars.TA_ALLOWED_PROVIDERS_VIP || 'anthropic,xai,google,openai' }}
+          TA_ALLOWED_PROVIDERS_NORMAL: ${{ vars.TA_ALLOWED_PROVIDERS_NORMAL || 'anthropic,google,openai' }}
+          TA_ALLOWED_PROVIDERS_VIP: ${{ vars.TA_ALLOWED_PROVIDERS_VIP || 'anthropic,google,openai' }}
           TRADINGAGENTS_OUTPUT_LANGUAGE: Persian
           TRADINGAGENTS_NO_UPDATE_CHECK: "1"
         run: python run_signal.py
-
-      - name: Save Grok usage counter
-        if: ${{ always() && github.event.inputs.mode == 'run' && steps.gate.outputs.open != 'false' }}
-        uses: actions/cache/save@v4
-        with:
-          path: grok_usage.json
-          key: grok-usage-${{ github.run_id }}
