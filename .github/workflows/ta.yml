@@ -38,15 +38,15 @@ jobs:
     # One definition of every model, used by all steps below. Repo Variables named TA_MODEL_* or TA_GROK_* are NOT read.
     # Claude: claude-haiku-5-5 only.
     # Grok: grok-4.3. Daily budget (Tehran): NORMAL 2 engine runs, VIP 4, enforced in run_signal.py.
-    # Gemini: DEEP gemini-3.8-flash, QUICK gemini-3.5-flash-lite. OpenAI: gpt-5-mini.
+    # Gemini: DEEP gemini-3.8-flash, QUICK gemini-3.5-flash-lite. OpenAI (TEST): glm-5.3-flash.
     env:
       TA_CLAUDE_MODEL: claude-haiku-5-5
       TA_CLAUDE_QUICK_MODEL: claude-haiku-5-5
       TA_GROK_MODEL: grok-4.3
       TA_GEMINI_MODEL: gemini-3.8-flash
       TA_GEMINI_QUICK_MODEL: gemini-3.5-flash-lite
-      TA_OPENAI_MODEL: gpt-5-mini
-      TA_OPENAI_QUICK_MODEL: gpt-5-mini
+      TA_OPENAI_MODEL: glm-5.3-flash
+      TA_OPENAI_QUICK_MODEL: glm-5.3-flash
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
