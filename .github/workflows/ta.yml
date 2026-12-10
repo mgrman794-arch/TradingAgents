@@ -163,6 +163,8 @@ jobs:
           # a failing engine no longer stops the whole signal
           TA_REQUIRE_ALL_ENGINES: "0"
           TA_RUN_ALL: "1"
+          # per-engine time cap in seconds (run_signal.py skips an engine that runs longer)
+          TA_ENGINE_TIMEOUT: "420"
 
           # X context optional (won't fail when token missing)
           TA_ENABLE_X_CONTEXT: "1"
