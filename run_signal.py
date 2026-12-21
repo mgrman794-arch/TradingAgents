@@ -37,11 +37,9 @@ def env(name, default=''):
     return value or default
 
 # Time guards. One slow engine must not block the whole run (it used to be 300-400 s, now often >1200 s).
-ENGINE_TIMEOUT_SEC = int(env('TA_ENGINE_TIMEOUT_SEC', '1000'))    # per engine
-XAI_TIMEOUT_SEC = int(env('TA_XAI_TIMEOUT_SEC', '1800'))          # GLM runs in the xai slot (401-1520 s seen, once >1700 s)
-TOTAL_BUDGET_SEC = int(env('TA_MAX_TOTAL_RUN_SEC', '6000'))       # no new engine starts after this (ta.yml job limit is 150 min = 9000 s)
-VOTE_WINDOW_SEC = int(env('TA_VOTE_WINDOW_SEC', '86400'))         # all engines run; set e.g. 300 to cut extra engines off after the first success, 0 = first engine only
-MODEL_FALLBACK = env('TA_MODEL_FALLBACK', '1').lower() in ('1', 'true', 'yes')  # on a 503/404 retry the provider's last-resort model
+ENGINE_TIMEOUT_SEC = int(env('TA_ENGINE_TIMEOUT_SEC', '600'))     # per engine
+XAI_TIMEOUT_SEC = int(env('TA_XAI_TIMEOUT_SEC', '1700'))          # GLM runs in the xai slot and is slow (730-1520 s seen)
+TOTAL_BUDGET_SEC = int(env('TA_MAX_TOTAL_RUN_SEC', '2700'))       # no new engine starts after this
 TREND_GATE = env('TA_TREND_GATE', '1').lower() in ('1', 'true', 'yes')  # 0 turns the trend gate off
 TREND_DEAD_ZONE_ATR = float(env('TA_TREND_DEAD_ZONE_ATR', '0.25'))  # EMA9-EMA21 gap below this many ATR = no trend
 HORIZON_GATE = env('TA_HORIZON_GATE', '1').lower() in ('1', 'true', 'yes')      # 0: never block on a long model horizon
@@ -357,33 +355,6 @@ def resolve_models(default_config):
         resolved.append((provider, deep, quick))
     return resolved
 
-UNAVAILABLE_RE = re.compile(r'(\b503\b|\b404\b|not configured|not available|model_not_found|does not exist|پیکربندی)', re.I)
-
-def model_unavailable(reason):
-    """True when a failure means 'this model name is not served' (not a timeout or a bad answer)."""
-    return bool(UNAVAILABLE_RE.search(str(reason or '')))
-
-FALLBACK_MODELS = {'google': 'gemini-3-flash-preview'}  # the Gemini default already used in ta.yml
-
-def fallback_pair(provider, last_resort):
-    """(deep, quick) retry model for a provider: TA_<PROVIDER>_FALLBACK_MODEL, then FALLBACK_MODELS, then last resort."""
-    name = {'anthropic': 'CLAUDE', 'xai': 'GROK', 'google': 'GEMINI', 'openai': 'OPENAI'}[provider]
-    one = env(f'TA_{name}_FALLBACK_MODEL') or FALLBACK_MODELS.get(provider)
-    return (one, one) if one else last_resort
-
-def build_attempts(resolved, enabled=True):
-    """(provider, deep, quick, is_fallback) list: each provider's chosen model, then its last-resort model.
-
-    The fallback entry runs only when the chosen model failed as 'unavailable' (503/404), never after a timeout.
-    """
-    last = {row[0]: fallback_pair(row[0], (row[4], row[5])) for row in PROVIDERS}
-    attempts = []
-    for provider, deep, quick in resolved:
-        attempts.append((provider, deep, quick, False))
-        if enabled and last[provider] != (deep, quick):
-            attempts.append((provider, last[provider][0], last[provider][1], True))
-    return attempts
-
 HORIZON_LINE_RE = re.compile(r'Time Horizon\**\s*:\s*\**\s*([^\n]+)', re.I)
 HORIZON_LONG_RE = re.compile(r'(ماه|هفته|سال|month|week|year|quarter)', re.I)
 
@@ -480,19 +451,6 @@ def apply_intraday_patch(extra):
     if patched or schema != 'already':
         print(f'intraday patch: prompt modules={len(patched)} {patched[:6]}; schema={schema}')
     return patched, schema
-
-def extra_engine_timeout(base, first_done, window, now=None):
-    """Timeout for an engine started after one already succeeded (it only adds a vote).
-
-    Returns None when it must not start: no vote window, or less than 30 s of the window left.
-    The signal direction never depends on these engines, so they must not delay the signal.
-    """
-    if window <= 0 or first_done is None:
-        return None
-    remaining = window - ((time.monotonic() if now is None else now) - first_done)
-    if remaining < 30:
-        return None
-    return int(min(base, remaining))
 
 def side_from_decision(decision, text):
     """Map the TradingAgents rating to BUY/SELL/HOLD. Returns (side, resolved).
@@ -704,25 +662,14 @@ def main():
 
     providers = resolve_models(DEFAULT_CONFIG)
     intraday_text = intraday_instruction(symbol, timeframe, start_quote)
-    run_all = env('TA_RUN_ALL', '1').lower() in ('1', 'true', 'yes')
+    run_all = env('TA_RUN_ALL').lower() in ('1', 'true', 'yes')
     today = dt.datetime.now(UTC).date().isoformat()
     failures, results = [], []
-    first_done = None
-    attempts = build_attempts(providers, MODEL_FALLBACK)
-    settled, retryable = set(), set()
-    for provider, deep_model, quick_model, is_fallback in attempts:
-        if is_fallback and (provider in settled or provider not in retryable):
-            continue
+    for provider, deep_model, quick_model in providers:
         if results and time.monotonic() - started > TOTAL_BUDGET_SEC:
             print(f'time budget {TOTAL_BUDGET_SEC}s used; skipping {provider} and the engines after it')
             break
         # Gemini via the gateway is driven through the package's OpenAI-compatible client.
-        engine_timeout = XAI_TIMEOUT_SEC if provider == 'xai' else ENGINE_TIMEOUT_SEC
-        if results:
-            engine_timeout = extra_engine_timeout(engine_timeout, first_done, VOTE_WINDOW_SEC)
-            if engine_timeout is None:
-                print(f'signal is ready; skipping {provider} and the engines after it (vote window {VOTE_WINDOW_SEC}s)')
-                break
         sdk_provider = 'openai' if (provider == 'google' and GEMINI_GATEWAY) else provider
         config = DEFAULT_CONFIG.copy()
         config.update(
@@ -749,13 +696,11 @@ def main():
             if INTRADAY_PROMPT:
                 apply_intraday_patch(intraday_text)
             run_state, run_decision = call_with_timeout(
-                graph.propagate, engine_timeout,
+                graph.propagate, XAI_TIMEOUT_SEC if provider == 'xai' else ENGINE_TIMEOUT_SEC,
                 research_ticker, today)
         except Exception as exc:
             reason = safe_reason(exc)
             failures.append((provider, type(exc).__name__, reason))
-            if model_unavailable(reason):
-                retryable.add(provider)
             print(f'provider {provider} failed: {reason}')
             traceback.print_exc()
             notify(f'⚠️ {ENGINE_NAMES[provider]} اجرا نشد | {asset}',
@@ -774,9 +719,6 @@ def main():
         results.append({'provider': provider, 'model': deep_model, 'seconds': seconds,
                         'decision': run_decision, 'text': run_text,
                         'side': run_side, 'resolved': run_resolved})
-        settled.add(provider)
-        if first_done is None:
-            first_done = time.monotonic()
         notify(f'✅ {ENGINE_NAMES[provider]} تحلیل کرد | {asset}',
                f'مدل: {deep_model}\nرتبه: {run_decision} ← {run_side}\nزمان: {seconds} ثانیه',
                'default', 'white_check_mark')
@@ -932,7 +874,7 @@ def main():
         f'{BAR}\n📊 گزارش عملکرد موتورهای AI و Agentها\n{BAR}\n'
         f'📌 دارایی: {asset} | نماد: {symbol} | تایم‌فریم: {timeframe}\n'
         f"🏦 منبع قیمت: {quote['source']}\n"
-        f"🧠 حالت: {'همهٔ موتورها (با رأی‌گیری)' if len(results) > 1 else 'اولین موتور موفق'}\n"
+        f"🧠 حالت: {'همهٔ موتورها (با رأی‌گیری)' if run_all else 'اولین موتور موفق'}\n"
         + '\n'.join(engine_lines) + '\n'
         f"🌐 مسیر Claude: {GATEWAY_URLS['anthropic'] or 'api.anthropic.com'}\n"
         f'⌛ کل زمان گردش‌کار تا انتشار: {elapsed} ثانیه\n'
