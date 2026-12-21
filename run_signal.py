@@ -41,6 +41,7 @@ ENGINE_TIMEOUT_SEC = int(env('TA_ENGINE_TIMEOUT_SEC', '600'))     # per engine
 XAI_TIMEOUT_SEC = int(env('TA_XAI_TIMEOUT_SEC', '1700'))          # GLM runs in the xai slot and is slow (730-1520 s seen)
 TOTAL_BUDGET_SEC = int(env('TA_MAX_TOTAL_RUN_SEC', '2700'))       # no new engine starts after this
 TREND_GATE = env('TA_TREND_GATE', '1').lower() in ('1', 'true', 'yes')  # 0 turns the trend gate off
+TREND_DEAD_ZONE_ATR = float(env('TA_TREND_DEAD_ZONE_ATR', '0.25'))  # EMA9-EMA21 gap below this many ATR = no trend
 HORIZON_GATE = env('TA_HORIZON_GATE', '1').lower() in ('1', 'true', 'yes')      # 0: never block on a long model horizon
 INTRADAY_PROMPT = env('TA_INTRADAY_PROMPT', '1').lower() in ('1', 'true', 'yes')  # 0: leave the package prompts untouched
 
@@ -64,20 +65,27 @@ def call_with_timeout(fn, timeout, *args):
         raise box['error']
     return box.get('value')
 
-def trend_gate(side, ema9, ema21, enabled=True, timeframe='30m'):
-    """Block the entry when the model direction opposes the short trend (EMA9 vs EMA21).
+def trend_gate(side, ema9, ema21, enabled=True, timeframe='30m', atr=None, price=None, dead_zone=0.25):
+    """Block the entry only when the model direction clearly opposes the short trend.
 
     Returns (blocked, note). The model direction is not changed; only the entry levels are withheld.
-    HOLD, a flat EMA pair or a disabled gate never block.
+    Never blocks when: the gate is off, the side is HOLD, the EMA9/EMA21 gap is under `dead_zone` x ATR
+    (a flat pair is no trend), or the price already sits on the model's side of both averages
+    (SELL with the price below both EMAs, BUY with the price above both).
     """
     if not enabled or side not in ('BUY', 'SELL') or ema9 == ema21:
+        return False, ''
+    if atr and abs(ema9 - ema21) < dead_zone * atr:
         return False, ''
     trend = 'BUY' if ema9 > ema21 else 'SELL'
     if trend == side:
         return False, ''
+    if price is not None:
+        low, high = min(ema9, ema21), max(ema9, ema21)
+        if (side == 'SELL' and price < low) or (side == 'BUY' and price > high):
+            return False, ''
     fa = {'BUY': 'صعودی', 'SELL': 'نزولی'}
     return True, f'جهت مدل ({side}) با روند {timeframe} ({fa[trend]}) نمی‌خواند؛ ورود صادر نشد.'
-
 SERVER = env('NTFY_SERVER', 'https://ntfy.sh').rstrip('/')
 TOPIC = env('NTFY_TOPIC')
 ONE_XAI_ANTHROPIC_URL = 'https://1xai.ir/anthropic'
@@ -771,7 +779,8 @@ def main():
         flags.append('تعارض جهت با EMA')
     if quote['atr'] / quote['price'] > 0.02:
         flags.append('نوسان نسبی بسیار بالا')
-    blocked, block_note = trend_gate(side, quote['ema9'], quote['ema21'], TREND_GATE, timeframe)
+    blocked, block_note = trend_gate(side, quote['ema9'], quote['ema21'], TREND_GATE, timeframe,
+                                    atr=quote['atr'], price=quote['price'], dead_zone=TREND_DEAD_ZONE_ATR)
     hz_long, hz_text = horizon_long(final_text, HORIZON_GATE) if side in ('BUY', 'SELL') else (False, '')
     if hz_long:
         blocked = True
