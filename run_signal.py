@@ -37,8 +37,10 @@ def env(name, default=''):
     return value or default
 
 # Time guards. One slow engine must not block the whole run (it used to be 300-400 s, now often >1200 s).
-ENGINE_TIMEOUT_SEC = int(env('TA_ENGINE_TIMEOUT_SEC', '420'))     # per engine
-TOTAL_BUDGET_SEC = int(env('TA_MAX_TOTAL_RUN_SEC', '1100'))       # no new engine starts after this
+ENGINE_TIMEOUT_SEC = int(env('TA_ENGINE_TIMEOUT_SEC', '600'))     # per engine
+XAI_TIMEOUT_SEC = int(env('TA_XAI_TIMEOUT_SEC', '1700'))          # GLM runs in the xai slot and is slow (730-1520 s seen)
+TOTAL_BUDGET_SEC = int(env('TA_MAX_TOTAL_RUN_SEC', '2700'))       # no new engine starts after this
+TREND_GATE = env('TA_TREND_GATE', '1').lower() in ('1', 'true', 'yes')  # 0 turns the trend gate off
 
 def call_with_timeout(fn, timeout, *args):
     """Run fn(*args) in a daemon thread. Raises TimeoutError when it takes longer than `timeout` seconds.
@@ -59,6 +61,20 @@ def call_with_timeout(fn, timeout, *args):
     if 'error' in box:
         raise box['error']
     return box.get('value')
+
+def trend_gate(side, ema9, ema21, enabled=True, timeframe='30m'):
+    """Block the entry when the model direction opposes the short trend (EMA9 vs EMA21).
+
+    Returns (blocked, note). The model direction is not changed; only the entry levels are withheld.
+    HOLD, a flat EMA pair or a disabled gate never block.
+    """
+    if not enabled or side not in ('BUY', 'SELL') or ema9 == ema21:
+        return False, ''
+    trend = 'BUY' if ema9 > ema21 else 'SELL'
+    if trend == side:
+        return False, ''
+    fa = {'BUY': 'صعودی', 'SELL': 'نزولی'}
+    return True, f'جهت مدل ({side}) با روند {timeframe} ({fa[trend]}) نمی‌خواند؛ ورود صادر نشد.'
 
 SERVER = env('NTFY_SERVER', 'https://ntfy.sh').rstrip('/')
 TOPIC = env('NTFY_TOPIC')
@@ -568,7 +584,8 @@ def main():
         try:
             graph = TradingAgentsGraph(selected_analysts=['market', 'news'], debug=False, config=config)
             run_state, run_decision = call_with_timeout(
-                graph.propagate, ENGINE_TIMEOUT_SEC, research_ticker, today)
+                graph.propagate, XAI_TIMEOUT_SEC if provider == 'xai' else ENGINE_TIMEOUT_SEC,
+                research_ticker, today)
         except Exception as exc:
             reason = safe_reason(exc)
             failures.append((provider, type(exc).__name__, reason))
@@ -650,9 +667,12 @@ def main():
         flags.append('تعارض جهت با EMA')
     if quote['atr'] / quote['price'] > 0.02:
         flags.append('نوسان نسبی بسیار بالا')
+    blocked, block_note = trend_gate(side, quote['ema9'], quote['ema21'], TREND_GATE, timeframe)
     score = max(0, 100 - len(flags))
     rank = ('🥇 GOLD SIGNAL' if score >= 80 else '🟢 SEMI SAFE' if score >= 60
             else '🟡 HIGH CAUTION' if score >= 50 else '🔴 RISKY SIGNAL')
+    if blocked:
+        rank = '⏸ NO ENTRY'
     side_fa = {'BUY': '🟢 خرید (BUY)', 'SELL': '🔴 فروش (SELL)',
                'HOLD': '🟡 خنثی/انتظار (HOLD)'}[side]
 
@@ -660,6 +680,8 @@ def main():
     if side == 'HOLD':
         levels = (f"📍 Reference price: {quote['price']:.5f}\n"
                   '⛔ Levels: neutral direction, no entry is issued.')
+    elif blocked:
+        levels = f'⛔ Entry: not issued. {block_note}'
     elif live and band_ok:
         entry = quote['ask'] if side == 'BUY' else quote['bid']
         # ATR-based risk. TP1=1.5R, TP2=2.5R. A target plan, not a profit guarantee.
