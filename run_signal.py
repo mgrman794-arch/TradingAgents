@@ -38,9 +38,10 @@ def env(name, default=''):
 
 # Time guards. One slow engine must not block the whole run (it used to be 300-400 s, now often >1200 s).
 ENGINE_TIMEOUT_SEC = int(env('TA_ENGINE_TIMEOUT_SEC', '1000'))    # per engine
-XAI_TIMEOUT_SEC = int(env('TA_XAI_TIMEOUT_SEC', '1000'))          # GLM runs in the xai slot (729-1520 s seen); same cap as the others
-TOTAL_BUDGET_SEC = int(env('TA_MAX_TOTAL_RUN_SEC', '5000'))       # no new engine starts after this (4 engines x 1000 s fit)
+XAI_TIMEOUT_SEC = int(env('TA_XAI_TIMEOUT_SEC', '1800'))          # GLM runs in the xai slot (401-1520 s seen, once >1700 s)
+TOTAL_BUDGET_SEC = int(env('TA_MAX_TOTAL_RUN_SEC', '6000'))       # no new engine starts after this (ta.yml job limit is 150 min = 9000 s)
 VOTE_WINDOW_SEC = int(env('TA_VOTE_WINDOW_SEC', '86400'))         # all engines run; set e.g. 300 to cut extra engines off after the first success, 0 = first engine only
+MODEL_FALLBACK = env('TA_MODEL_FALLBACK', '1').lower() in ('1', 'true', 'yes')  # on a 503/404 retry the provider's last-resort model
 TREND_GATE = env('TA_TREND_GATE', '1').lower() in ('1', 'true', 'yes')  # 0 turns the trend gate off
 TREND_DEAD_ZONE_ATR = float(env('TA_TREND_DEAD_ZONE_ATR', '0.25'))  # EMA9-EMA21 gap below this many ATR = no trend
 HORIZON_GATE = env('TA_HORIZON_GATE', '1').lower() in ('1', 'true', 'yes')      # 0: never block on a long model horizon
@@ -355,6 +356,33 @@ def resolve_models(default_config):
         print(f'provider {provider}: deep={deep} quick={quick}')
         resolved.append((provider, deep, quick))
     return resolved
+
+UNAVAILABLE_RE = re.compile(r'(\b503\b|\b404\b|not configured|not available|model_not_found|does not exist|پیکربندی)', re.I)
+
+def model_unavailable(reason):
+    """True when a failure means 'this model name is not served' (not a timeout or a bad answer)."""
+    return bool(UNAVAILABLE_RE.search(str(reason or '')))
+
+FALLBACK_MODELS = {'google': 'gemini-3-flash-preview'}  # the Gemini default already used in ta.yml
+
+def fallback_pair(provider, last_resort):
+    """(deep, quick) retry model for a provider: TA_<PROVIDER>_FALLBACK_MODEL, then FALLBACK_MODELS, then last resort."""
+    name = {'anthropic': 'CLAUDE', 'xai': 'GROK', 'google': 'GEMINI', 'openai': 'OPENAI'}[provider]
+    one = env(f'TA_{name}_FALLBACK_MODEL') or FALLBACK_MODELS.get(provider)
+    return (one, one) if one else last_resort
+
+def build_attempts(resolved, enabled=True):
+    """(provider, deep, quick, is_fallback) list: each provider's chosen model, then its last-resort model.
+
+    The fallback entry runs only when the chosen model failed as 'unavailable' (503/404), never after a timeout.
+    """
+    last = {row[0]: fallback_pair(row[0], (row[4], row[5])) for row in PROVIDERS}
+    attempts = []
+    for provider, deep, quick in resolved:
+        attempts.append((provider, deep, quick, False))
+        if enabled and last[provider] != (deep, quick):
+            attempts.append((provider, last[provider][0], last[provider][1], True))
+    return attempts
 
 HORIZON_LINE_RE = re.compile(r'Time Horizon\**\s*:\s*\**\s*([^\n]+)', re.I)
 HORIZON_LONG_RE = re.compile(r'(ماه|هفته|سال|month|week|year|quarter)', re.I)
@@ -680,7 +708,11 @@ def main():
     today = dt.datetime.now(UTC).date().isoformat()
     failures, results = [], []
     first_done = None
-    for provider, deep_model, quick_model in providers:
+    attempts = build_attempts(providers, MODEL_FALLBACK)
+    settled, retryable = set(), set()
+    for provider, deep_model, quick_model, is_fallback in attempts:
+        if is_fallback and (provider in settled or provider not in retryable):
+            continue
         if results and time.monotonic() - started > TOTAL_BUDGET_SEC:
             print(f'time budget {TOTAL_BUDGET_SEC}s used; skipping {provider} and the engines after it')
             break
@@ -722,6 +754,8 @@ def main():
         except Exception as exc:
             reason = safe_reason(exc)
             failures.append((provider, type(exc).__name__, reason))
+            if model_unavailable(reason):
+                retryable.add(provider)
             print(f'provider {provider} failed: {reason}')
             traceback.print_exc()
             notify(f'⚠️ {ENGINE_NAMES[provider]} اجرا نشد | {asset}',
@@ -740,6 +774,7 @@ def main():
         results.append({'provider': provider, 'model': deep_model, 'seconds': seconds,
                         'decision': run_decision, 'text': run_text,
                         'side': run_side, 'resolved': run_resolved})
+        settled.add(provider)
         if first_done is None:
             first_done = time.monotonic()
         notify(f'✅ {ENGINE_NAMES[provider]} تحلیل کرد | {asset}',
