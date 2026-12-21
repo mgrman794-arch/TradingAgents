@@ -1,21 +1,32 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Market-regime probe: is a SELL-heavy bot only following a falling market?
+"""Market-direction probe: is a SELL-heavy bot only following a falling market?
 
-No model is called and no token is spent. For every asset it reads closed bars from the same
-price feed run_signal.py uses and reports the real price direction over 4h / 12h / 24h.
-Put this table next to the signals you got on ntfy:
+No model is called and no token is spent. It reads closed 30m candles from Binance's public
+market-data endpoint (no key) and reports the real price direction over 4h / 12h / 24h.
+Compare this table with the signals that reached ntfy:
   market mostly rising, bot says SELL   -> bug in the bot
-  market mostly falling, bot says SELL  -> the bot follows the market (not a bug)
+  market mostly falling, bot says SELL  -> the bot follows the market
+Coverage: GOLD (via PAXG, a gold-backed token) and crypto. Forex pairs are not covered.
 """
 from __future__ import annotations
 
-from urllib.parse import quote as urlquote
+import json
+import os
+import sys
+import time
+import urllib.request
 
+KLINES = 'https://data-api.binance.vision/api/v3/klines'
+SYMBOLS = {
+    'GOLD': 'PAXGUSDT', 'BTC': 'BTCUSDT', 'ETH': 'ETHUSDT', 'LTC': 'LTCUSDT', 'SOL': 'SOLUSDT',
+    'TRX': 'TRXUSDT', 'XRP': 'XRPUSDT', 'DOGE': 'DOGEUSDT', 'ADA': 'ADAUSDT',
+}
 HORIZONS = (4, 12, 24)   # hours
 DEAD_ZONE = 0.001        # |return| below 0.1% counts as flat
-EMA_WINDOW = 48          # bars used for the EMA9-vs-EMA21 share
-BAR = '━━━━━━━━━━━━━━━━━━'
+BARS_PER_HOUR = 2        # 30m candles
+EMA_WINDOW = 48          # last bars used for the EMA9-vs-EMA21 share
+BAR = '━' * 18
 
 
 def ema(values, span):
@@ -27,16 +38,15 @@ def ema(values, span):
     return out
 
 
-def parse_closes(payload):
-    """Closes of CLOSED bars, oldest first. The feed sends newest-first plus one open bar."""
-    rows = payload.get('bars') if isinstance(payload, dict) else None
+def closed_closes(rows, now_ms):
+    """Closes of CLOSED candles, oldest first. Binance row: [openTime, o, h, l, c, v, closeTime, ...]."""
     seen = {}
-    for bar in rows or []:
-        if not isinstance(bar, dict) or bar.get('isOpen'):
-            continue
+    for row in rows or []:
         try:
-            seen[str(bar['openTime'])] = float(bar['close'])
-        except (KeyError, TypeError, ValueError):
+            if int(row[6]) > now_ms:
+                continue  # candle still forming
+            seen[int(row[0])] = float(row[4])
+        except (IndexError, TypeError, ValueError):
             continue
     return [seen[k] for k in sorted(seen)]
 
@@ -47,15 +57,14 @@ def arrow(ret):
     return '↑' if ret > DEAD_ZONE else '↓' if ret < -DEAD_ZONE else '→'
 
 
-def summarize(closes, bars_per_hour):
-    """Returns {'rets': {hours: return or None}, 'ema_up_share', 'ema_up'}; None if too few bars."""
+def summarize(closes):
+    """{'rets': {hours: return|None}, 'ema_up_share', 'ema_up'}; None when there are too few bars."""
     if len(closes) < 30:
         return None
     rets = {}
     for h in HORIZONS:
-        n = int(h * bars_per_hour)
-        ok = len(closes) > n and closes[-1 - n] > 0
-        rets[h] = closes[-1] / closes[-1 - n] - 1 if ok else None
+        n = int(h * BARS_PER_HOUR)
+        rets[h] = closes[-1] / closes[-1 - n] - 1 if len(closes) > n and closes[-1 - n] > 0 else None
     e9, e21 = ema(closes, 9), ema(closes, 21)
     tail = list(zip(e9[-EMA_WINDOW:], e21[-EMA_WINDOW:]))
     up = sum(1 for a, b in tail if a > b)
@@ -63,7 +72,7 @@ def summarize(closes, bars_per_hour):
 
 
 def verdict(summaries):
-    """Assets counted by 12h direction (up, down, flat)."""
+    """Assets counted by their 12h direction: (up, down, flat)."""
     arrows = [arrow(s['rets'][12]) for s in summaries.values() if s]
     return arrows.count('↑'), arrows.count('↓'), arrows.count('→')
 
@@ -74,12 +83,12 @@ def line(name, s):
         r = s['rets'][h]
         parts.append(f'{h}h{arrow(r)}' + ('' if r is None else f'{r * 100:+.1f}%'))
     ema_txt = 'EMA صعودی' if s['ema_up'] else 'EMA نزولی'
-    return f'{name:<6} ' + ' '.join(parts) + f' | {ema_txt} ({s["ema_up_share"] * 100:.0f}%)'
+    return f'{name:<5} ' + ' '.join(parts) + f' | {ema_txt} ({s["ema_up_share"] * 100:.0f}%)'
 
 
 def report(summaries, errors):
     up, down, flat = verdict(summaries)
-    lines = [BAR, '📊 جهت واقعی بازار (بدون مدل، بدون هزینه)', BAR]
+    lines = [BAR, '\U0001F4CA جهت واقعی بازار (بدون مدل، بدون هزینه)', BAR]
     lines += [line(n, s) for n, s in summaries.items()]
     lines += [f'⚠️ {n}: {why}' for n, why in errors.items()]
     lines += [BAR, f'۱۲ ساعت اخیر: {up} صعودی | {down} نزولی | {flat} خنثی',
@@ -88,40 +97,52 @@ def report(summaries, errors):
     return '\n'.join(lines)
 
 
-def scan(assets, get, not_found, intervals, interval_key='30m', bars_per_hour=2):
-    """assets: {name: (feed symbol candidates, ...)}; get(path, params) -> parsed JSON."""
+def fetch(symbol):
+    url = f'{KLINES}?symbol={symbol}&interval=30m&limit=200'
+    req = urllib.request.Request(url, headers={'User-Agent': 'tradingagents-probe/1.0'})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode('utf-8'))
+
+
+def scan(symbols, fetcher, now_ms):
     out, errors = {}, {}
-    for name, spec in assets.items():
-        last = 'no symbol'
-        for sym in spec[0]:
-            try:
-                payload = get('/' + urlquote(sym, safe='') + '/ohlc',
-                              {'interval': intervals[interval_key], 'limit': 200})
-            except not_found:
-                last = f'{sym}: not found'
-                continue
-            except Exception as exc:
-                last = f'{sym}: {type(exc).__name__}'
-                break
-            summary = summarize(parse_closes(payload), bars_per_hour)
-            if summary:
-                out[name], last = summary, None
-                break
-            last = f'{sym}: too few bars'
-        if last:
-            errors[name] = last
+    for name, sym in symbols.items():
+        try:
+            summary = summarize(closed_closes(fetcher(sym), now_ms))
+        except Exception as exc:  # one failing asset must not stop the others
+            errors[name] = f'{sym}: {type(exc).__name__} {str(exc)[:60]}'
+            continue
+        if summary:
+            out[name] = summary
+        else:
+            errors[name] = f'{sym}: too few bars'
     return out, errors
 
 
+def notify(text):
+    topic = (os.getenv('NTFY_TOPIC') or '').strip()
+    if not topic:
+        print('NTFY_TOPIC is empty; printed only.')
+        return
+    server = (os.getenv('NTFY_SERVER') or 'https://ntfy.sh').strip().rstrip('/')
+    req = urllib.request.Request(f'{server}/{topic}', data=text.encode('utf-8'), method='POST',
+                                 headers={'Title': 'Market direction probe', 'Tags': 'bar_chart'})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        print('ntfy status', resp.status)
+
+
 def main():
-    import run_signal as rs
-    wanted = [a.strip().upper() for a in rs.env('TA_PROBE_ASSETS').split(',') if a.strip()] or list(rs.ASSETS)
-    assets = {a: rs.ASSETS[a] for a in wanted if a in rs.ASSETS}
-    summaries, errors = scan(assets, rs._get, rs.SymbolNotFound, rs.INTERVALS)
+    wanted = [a.strip().upper() for a in (os.getenv('TA_PROBE_ASSETS') or '').split(',') if a.strip()]
+    symbols = {a: s for a, s in SYMBOLS.items() if not wanted or a in wanted}
+    summaries, errors = scan(symbols, fetch, int(time.time() * 1000))
     text = report(summaries, errors)
     print(text)
-    rs.notify('📊 بررسی جهت بازار', text, 'default', 'bar_chart')
+    try:
+        notify(text)
+    except Exception as exc:
+        print('ntfy failed:', type(exc).__name__, exc)
+    return 0 if summaries else 1
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

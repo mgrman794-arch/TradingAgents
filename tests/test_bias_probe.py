@@ -1,13 +1,11 @@
-import datetime as dt
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import bias_probe as bp  # noqa: E402
 
-
-class NotFound(RuntimeError):
-    pass
+STEP = 1_800_000
+START = 1_700_000_000_000
 
 
 def series(drift, n=200):
@@ -18,53 +16,56 @@ def series(drift, n=200):
     return out
 
 
-def payload(closes):
-    t0 = dt.datetime(2026, 12, 1)
-    bars = [{'openTime': (t0 + dt.timedelta(minutes=30 * i)).isoformat() + 'Z', 'close': c, 'isOpen': False}
-            for i, c in enumerate(closes)]
-    bars.reverse()  # the feed is newest-first
-    bars.insert(0, {'openTime': '2099-01-01T00:00:00Z', 'close': 999999, 'isOpen': True})
-    return {'bars': bars}
+def rows(closes, with_open_bar=True):
+    out = [[START + i * STEP, 0, 0, 0, str(c), 0, START + i * STEP + STEP - 1] for i, c in enumerate(closes)]
+    if with_open_bar:
+        i = len(closes)
+        out.append([START + i * STEP, 0, 0, 0, '999999', 0, START + i * STEP + STEP - 1])
+    return out
 
 
-def test_parse_closes_oldest_first_and_skips_open_bar():
+def now_ms(closes):
+    return START + len(closes) * STEP  # the last appended bar is still open
+
+
+def test_closed_closes_skips_open_bar_and_keeps_order():
     closes = series(0.001, 60)
-    assert bp.parse_closes(payload(closes)) == closes
+    assert bp.closed_closes(rows(closes), now_ms(closes)) == closes
+
+
+def test_closed_closes_ignores_garbage_rows():
+    assert bp.closed_closes([None, [], ['x']], 1) == []
 
 
 def test_direction_is_symmetric():
-    up, down = bp.summarize(series(0.002), 2), bp.summarize(series(-0.002), 2)
-    assert all(bp.arrow(up['rets'][h]) == '↑' for h in bp.HORIZONS)
-    assert all(bp.arrow(down['rets'][h]) == '↓' for h in bp.HORIZONS)
+    up, down = bp.summarize(series(0.002)), bp.summarize(series(-0.002))
+    assert all(bp.arrow(up['rets'][h]) == '\u2191' for h in bp.HORIZONS)
+    assert all(bp.arrow(down['rets'][h]) == '\u2193' for h in bp.HORIZONS)
     assert up['ema_up'] and not down['ema_up']
     assert up['ema_up_share'] > 0.9 and down['ema_up_share'] < 0.1
 
 
 def test_too_few_bars_and_flat_market():
-    assert bp.summarize(series(0.001, 10), 2) is None
-    flat = bp.summarize([100.0] * 100, 2)
-    assert all(bp.arrow(flat['rets'][h]) == '→' for h in bp.HORIZONS)
+    assert bp.summarize(series(0.001, 10)) is None
+    flat = bp.summarize([100.0] * 100)
+    assert all(bp.arrow(flat['rets'][h]) == '\u2192' for h in bp.HORIZONS)
 
 
-def test_scan_falls_back_and_reports_errors():
-    def get(path, params):
-        if 'AAA' in path:
-            raise NotFound(path)
-        if 'BBB' in path:
-            return payload(series(0.002))
-        if 'CCC' in path:
-            raise TimeoutError('x')
-        raise NotFound(path)
+def test_scan_isolates_failures():
+    good, short = series(0.002), series(0.002, 10)
 
-    assets = {'X': (('AAA', 'BBB'),), 'Y': (('AAA',),), 'Z': (('CCC',),)}
-    ok, err = bp.scan(assets, get, NotFound, {'30m': '30m'})
-    assert list(ok) == ['X']
-    assert 'Y' in err and 'TimeoutError' in err['Z']
+    def fetcher(sym):
+        if sym == 'BAD':
+            raise TimeoutError('slow')
+        return rows(short if sym == 'SHORT' else good)
+
+    ok, err = bp.scan({'A': 'GOOD', 'B': 'BAD', 'C': 'SHORT'}, fetcher, now_ms(good))
+    assert list(ok) == ['A']
+    assert 'TimeoutError' in err['B'] and 'too few' in err['C']
 
 
 def test_report_counts():
-    ok = {'A': bp.summarize(series(0.002), 2), 'B': bp.summarize(series(-0.002), 2),
-          'C': bp.summarize(series(-0.002), 2)}
+    ok = {'A': bp.summarize(series(0.002)), 'B': bp.summarize(series(-0.002)), 'C': bp.summarize(series(-0.002))}
     assert bp.verdict(ok) == (1, 2, 0)
     text = bp.report(ok, {})
-    assert '1 صعودی' in text and '2 نزولی' in text
+    assert '1 \u0635\u0639\u0648\u062f\u06cc' in text and '2 \u0646\u0632\u0648\u0644\u06cc' in text

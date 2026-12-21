@@ -4,9 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       assets:
-        description: "فهرست دارایی‌ها با کاما (خالی = همه). مثال: GOLD,BTC,ETH"
+        description: "Comma-separated assets, empty = all. Example: GOLD,BTC,ETH"
         type: string
         default: ""
+  push:
+    branches: [Top]
+    paths:
+      - bias_probe.py
+      - .github/workflows/bias_probe.yml
 
 permissions:
   contents: read
