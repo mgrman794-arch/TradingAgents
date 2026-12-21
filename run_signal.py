@@ -14,6 +14,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from urllib.error import HTTPError, URLError
@@ -34,6 +35,30 @@ def env(name, default=''):
     """GitHub passes '' for unset vars/secrets; treat blank as missing."""
     value = (os.getenv(name) or '').strip()
     return value or default
+
+# Time guards. One slow engine must not block the whole run (it used to be 300-400 s, now often >1200 s).
+ENGINE_TIMEOUT_SEC = int(env('TA_ENGINE_TIMEOUT_SEC', '420'))     # per engine
+TOTAL_BUDGET_SEC = int(env('TA_MAX_TOTAL_RUN_SEC', '1100'))       # no new engine starts after this
+
+def call_with_timeout(fn, timeout, *args):
+    """Run fn(*args) in a daemon thread. Raises TimeoutError when it takes longer than `timeout` seconds.
+
+    A timed-out engine counts as a failure (never as SELL); its thread is abandoned and dies with the process.
+    """
+    box = {}
+    def work():
+        try:
+            box['value'] = fn(*args)
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the caller
+            box['error'] = exc
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        raise TimeoutError(f'engine exceeded {timeout}s')
+    if 'error' in box:
+        raise box['error']
+    return box.get('value')
 
 SERVER = env('NTFY_SERVER', 'https://ntfy.sh').rstrip('/')
 TOPIC = env('NTFY_TOPIC')
@@ -517,6 +542,9 @@ def main():
     today = dt.datetime.now(UTC).date().isoformat()
     failures, results = [], []
     for provider, deep_model, quick_model in providers:
+        if results and time.monotonic() - started > TOTAL_BUDGET_SEC:
+            print(f'time budget {TOTAL_BUDGET_SEC}s used; skipping {provider} and the engines after it')
+            break
         # Gemini via the gateway is driven through the package's OpenAI-compatible client.
         sdk_provider = 'openai' if (provider == 'google' and GEMINI_GATEWAY) else provider
         config = DEFAULT_CONFIG.copy()
@@ -539,7 +567,8 @@ def main():
         attempt_started = time.monotonic()
         try:
             graph = TradingAgentsGraph(selected_analysts=['market', 'news'], debug=False, config=config)
-            run_state, run_decision = graph.propagate(research_ticker, today)
+            run_state, run_decision = call_with_timeout(
+                graph.propagate, ENGINE_TIMEOUT_SEC, research_ticker, today)
         except Exception as exc:
             reason = safe_reason(exc)
             failures.append((provider, type(exc).__name__, reason))
