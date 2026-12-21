@@ -1,0 +1,29 @@
+name: Market Direction Probe (no cost)
+
+on:
+  workflow_dispatch:
+    inputs:
+      assets:
+        description: "فهرست دارایی‌ها با کاما (خالی = همه). مثال: GOLD,BTC,ETH"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Run probe (no model call, no token spent)
+        env:
+          PYTHONUNBUFFERED: "1"
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          NTFY_SERVER: ${{ vars.NTFY_SERVER }}
+          TA_PROBE_ASSETS: ${{ github.event.inputs.assets }}
+        run: python bias_probe.py
