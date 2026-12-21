@@ -37,10 +37,10 @@ def env(name, default=''):
     return value or default
 
 # Time guards. One slow engine must not block the whole run (it used to be 300-400 s, now often >1200 s).
-ENGINE_TIMEOUT_SEC = int(env('TA_ENGINE_TIMEOUT_SEC', '600'))     # per engine
-XAI_TIMEOUT_SEC = int(env('TA_XAI_TIMEOUT_SEC', '1700'))          # GLM runs in the xai slot and is slow (730-1520 s seen)
-TOTAL_BUDGET_SEC = int(env('TA_MAX_TOTAL_RUN_SEC', '2700'))       # no new engine starts after this
-VOTE_WINDOW_SEC = int(env('TA_VOTE_WINDOW_SEC', '0'))             # after the first engine succeeds, extra engines (votes only) get this many seconds in total; 0 = publish right away
+ENGINE_TIMEOUT_SEC = int(env('TA_ENGINE_TIMEOUT_SEC', '1000'))    # per engine
+XAI_TIMEOUT_SEC = int(env('TA_XAI_TIMEOUT_SEC', '1000'))          # GLM runs in the xai slot (729-1520 s seen); same cap as the others
+TOTAL_BUDGET_SEC = int(env('TA_MAX_TOTAL_RUN_SEC', '5000'))       # no new engine starts after this (4 engines x 1000 s fit)
+VOTE_WINDOW_SEC = int(env('TA_VOTE_WINDOW_SEC', '86400'))         # all engines run; set e.g. 300 to cut extra engines off after the first success, 0 = first engine only
 TREND_GATE = env('TA_TREND_GATE', '1').lower() in ('1', 'true', 'yes')  # 0 turns the trend gate off
 TREND_DEAD_ZONE_ATR = float(env('TA_TREND_DEAD_ZONE_ATR', '0.25'))  # EMA9-EMA21 gap below this many ATR = no trend
 HORIZON_GATE = env('TA_HORIZON_GATE', '1').lower() in ('1', 'true', 'yes')      # 0: never block on a long model horizon
@@ -676,7 +676,7 @@ def main():
 
     providers = resolve_models(DEFAULT_CONFIG)
     intraday_text = intraday_instruction(symbol, timeframe, start_quote)
-    run_all = env('TA_RUN_ALL').lower() in ('1', 'true', 'yes')
+    run_all = env('TA_RUN_ALL', '1').lower() in ('1', 'true', 'yes')
     today = dt.datetime.now(UTC).date().isoformat()
     failures, results = [], []
     first_done = None
