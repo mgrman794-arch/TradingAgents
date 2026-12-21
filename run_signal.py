@@ -41,6 +41,8 @@ ENGINE_TIMEOUT_SEC = int(env('TA_ENGINE_TIMEOUT_SEC', '600'))     # per engine
 XAI_TIMEOUT_SEC = int(env('TA_XAI_TIMEOUT_SEC', '1700'))          # GLM runs in the xai slot and is slow (730-1520 s seen)
 TOTAL_BUDGET_SEC = int(env('TA_MAX_TOTAL_RUN_SEC', '2700'))       # no new engine starts after this
 TREND_GATE = env('TA_TREND_GATE', '1').lower() in ('1', 'true', 'yes')  # 0 turns the trend gate off
+HORIZON_GATE = env('TA_HORIZON_GATE', '1').lower() in ('1', 'true', 'yes')      # 0: never block on a long model horizon
+INTRADAY_PROMPT = env('TA_INTRADAY_PROMPT', '1').lower() in ('1', 'true', 'yes')  # 0: leave the package prompts untouched
 
 def call_with_timeout(fn, timeout, *args):
     """Run fn(*args) in a daemon thread. Raises TimeoutError when it takes longer than `timeout` seconds.
@@ -345,6 +347,103 @@ def resolve_models(default_config):
         resolved.append((provider, deep, quick))
     return resolved
 
+HORIZON_LINE_RE = re.compile(r'Time Horizon\**\s*:\s*\**\s*([^\n]+)', re.I)
+HORIZON_LONG_RE = re.compile(r'(ماه|هفته|سال|month|week|year|quarter)', re.I)
+
+def horizon_long(text, enabled=True):
+    """True when the model's own '**Time Horizon**' line is in weeks/months/years.
+
+    A missing or 'not provided' horizon is not blocked (nothing to judge). Returns (is_long, horizon_text).
+    """
+    if not enabled:
+        return False, ''
+    match = HORIZON_LINE_RE.search(str(text or ''))
+    if not match:
+        return False, ''
+    value = match.group(1).strip()
+    return bool(HORIZON_LONG_RE.search(value)), value
+
+def intraday_instruction(symbol, timeframe, quote):
+    """Short-term instruction appended to every package agent prompt, with the verified live snapshot."""
+    text = (
+        'INTRADAY MODE (this overrides any longer default horizon above): the result feeds a '
+        f'{timeframe} chart signal held for a few hours, at most one trading day. Judge only the next 2 to 12 hours. '
+        'Do not use a weeks or months horizon. The 30-minute and hourly picture outweighs SMA50, SMA200 and fundamentals. '
+        'Use only Buy, Sell or Hold: Overweight and Underweight are portfolio-weight calls and are not allowed here '
+        '(Sell means open or hold a short, Buy means open or hold a long). '
+        "Write the time horizon in hours, e.g. '2-8 hours'. The price target and stop level must sit within about "
+        '1 to 3 times the ATR below, not at multi-week levels.'
+    )
+    try:
+        trend = 'above' if quote['ema9'] > quote['ema21'] else 'below' if quote['ema9'] < quote['ema21'] else 'equal to'
+        text += (f" Verified live {symbol} {timeframe} snapshot (taken just now): price {quote['price']:.2f}, "
+                 f"EMA9 {quote['ema9']:.2f} ({trend} EMA21 {quote['ema21']:.2f}), ATR {quote['atr']:.2f}.")
+    except Exception:
+        pass
+    return text
+
+SCHEMA_INTRADAY = {
+    'time_horizon': "Recommended holding period in HOURS for an intraday signal, e.g. '2-8 hours'. Never weeks or months.",
+    'rating': ('The final rating for a SHORT-TERM trade held a few hours. Use Buy, Sell or Hold only; Overweight and '
+               'Underweight are not allowed for this signal. Commit to the stronger side; choose Hold only when the '
+               'evidence is balanced or too thin.'),
+}
+
+def apply_intraday_patch(extra):
+    """Make the package agents think intraday, without editing the package.
+
+    1) Appends `extra` to get_language_instruction() in every tradingagents module that imported it
+       (the package adds that text to each agent prompt).
+    2) Rewrites the PortfolioDecision field descriptions (the structured-output instructions).
+    Idempotent and never raises: on any failure the run continues unpatched and the reason is printed.
+    """
+    patched = []
+    try:
+        for name, mod in list(sys.modules.items()):
+            if mod is None or not name.startswith('tradingagents.'):
+                continue
+            orig = getattr(mod, 'get_language_instruction', None)
+            if not callable(orig) or getattr(orig, '_intraday', False):
+                continue
+            def wrapper(*a, _orig=orig, **k):
+                base = (_orig(*a, **k) or '').rstrip()
+                return f'{base} {extra}' if base else extra
+            wrapper._intraday = True
+            setattr(mod, 'get_language_instruction', wrapper)
+            patched.append(name)
+    except Exception as exc:
+        print(f'intraday prompt patch failed: {type(exc).__name__}: {exc}')
+    schema = 'skipped'
+    saved = {}
+    model = None
+    try:
+        from tradingagents.agents import schemas as _schemas
+        model = _schemas.PortfolioDecision
+        if all(getattr(model.model_fields[k], 'description', '') == v for k, v in SCHEMA_INTRADAY.items()):
+            schema = 'already'
+        else:
+            for key, value in SCHEMA_INTRADAY.items():
+                saved[key] = model.model_fields[key].description
+                model.model_fields[key].description = value
+            model.model_rebuild(force=True)
+            described = model.model_json_schema()['properties']['time_horizon'].get('description', '')
+            model.model_validate({'rating': 'Hold', 'executive_summary': 'x', 'investment_thesis': 'y'})
+            schema = 'ok' if 'HOURS' in described else 'description-not-applied'
+            if schema != 'ok':
+                raise RuntimeError(schema)
+    except Exception as exc:
+        schema = f'failed ({type(exc).__name__}: {exc})'
+        try:
+            for key, value in saved.items():
+                model.model_fields[key].description = value
+            if saved:
+                model.model_rebuild(force=True)
+        except Exception:
+            pass
+    if patched or schema != 'already':
+        print(f'intraday patch: prompt modules={len(patched)} {patched[:6]}; schema={schema}')
+    return patched, schema
+
 def side_from_decision(decision, text):
     """Map the TradingAgents rating to BUY/SELL/HOLD. Returns (side, resolved).
 
@@ -554,6 +653,7 @@ def main():
     from tradingagents.graph.trading_graph import TradingAgentsGraph
 
     providers = resolve_models(DEFAULT_CONFIG)
+    intraday_text = intraday_instruction(symbol, timeframe, start_quote)
     run_all = env('TA_RUN_ALL').lower() in ('1', 'true', 'yes')
     today = dt.datetime.now(UTC).date().isoformat()
     failures, results = [], []
@@ -582,7 +682,11 @@ def main():
             print(f'provider {provider}: via gateway {GEMINI_GATEWAY} (OpenAI-compatible client)')
         attempt_started = time.monotonic()
         try:
+            if INTRADAY_PROMPT:
+                apply_intraday_patch(intraday_text)
             graph = TradingAgentsGraph(selected_analysts=['market', 'news'], debug=False, config=config)
+            if INTRADAY_PROMPT:
+                apply_intraday_patch(intraday_text)
             run_state, run_decision = call_with_timeout(
                 graph.propagate, XAI_TIMEOUT_SEC if provider == 'xai' else ENGINE_TIMEOUT_SEC,
                 research_ticker, today)
@@ -668,6 +772,11 @@ def main():
     if quote['atr'] / quote['price'] > 0.02:
         flags.append('نوسان نسبی بسیار بالا')
     blocked, block_note = trend_gate(side, quote['ema9'], quote['ema21'], TREND_GATE, timeframe)
+    hz_long, hz_text = horizon_long(final_text, HORIZON_GATE) if side in ('BUY', 'SELL') else (False, '')
+    if hz_long:
+        blocked = True
+        hz_note = f'افق زمانی مدل بلندمدت است ({hz_text[:60]}) و برای سیگنال {timeframe} مناسب نیست؛ ورود صادر نشد.'
+        block_note = f'{block_note} {hz_note}'.strip()
     score = max(0, 100 - len(flags))
     rank = ('🥇 GOLD SIGNAL' if score >= 80 else '🟢 SEMI SAFE' if score >= 60
             else '🟡 HIGH CAUTION' if score >= 50 else '🔴 RISKY SIGNAL')
