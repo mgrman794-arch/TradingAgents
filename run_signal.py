@@ -40,6 +40,7 @@ def env(name, default=''):
 ENGINE_TIMEOUT_SEC = int(env('TA_ENGINE_TIMEOUT_SEC', '600'))     # per engine
 XAI_TIMEOUT_SEC = int(env('TA_XAI_TIMEOUT_SEC', '1700'))          # GLM runs in the xai slot and is slow (730-1520 s seen)
 TOTAL_BUDGET_SEC = int(env('TA_MAX_TOTAL_RUN_SEC', '2700'))       # no new engine starts after this
+VOTE_WINDOW_SEC = int(env('TA_VOTE_WINDOW_SEC', '0'))             # after the first engine succeeds, extra engines (votes only) get this many seconds in total; 0 = publish right away
 TREND_GATE = env('TA_TREND_GATE', '1').lower() in ('1', 'true', 'yes')  # 0 turns the trend gate off
 TREND_DEAD_ZONE_ATR = float(env('TA_TREND_DEAD_ZONE_ATR', '0.25'))  # EMA9-EMA21 gap below this many ATR = no trend
 HORIZON_GATE = env('TA_HORIZON_GATE', '1').lower() in ('1', 'true', 'yes')      # 0: never block on a long model horizon
@@ -452,6 +453,19 @@ def apply_intraday_patch(extra):
         print(f'intraday patch: prompt modules={len(patched)} {patched[:6]}; schema={schema}')
     return patched, schema
 
+def extra_engine_timeout(base, first_done, window, now=None):
+    """Timeout for an engine started after one already succeeded (it only adds a vote).
+
+    Returns None when it must not start: no vote window, or less than 30 s of the window left.
+    The signal direction never depends on these engines, so they must not delay the signal.
+    """
+    if window <= 0 or first_done is None:
+        return None
+    remaining = window - ((time.monotonic() if now is None else now) - first_done)
+    if remaining < 30:
+        return None
+    return int(min(base, remaining))
+
 def side_from_decision(decision, text):
     """Map the TradingAgents rating to BUY/SELL/HOLD. Returns (side, resolved).
 
@@ -665,11 +679,18 @@ def main():
     run_all = env('TA_RUN_ALL').lower() in ('1', 'true', 'yes')
     today = dt.datetime.now(UTC).date().isoformat()
     failures, results = [], []
+    first_done = None
     for provider, deep_model, quick_model in providers:
         if results and time.monotonic() - started > TOTAL_BUDGET_SEC:
             print(f'time budget {TOTAL_BUDGET_SEC}s used; skipping {provider} and the engines after it')
             break
         # Gemini via the gateway is driven through the package's OpenAI-compatible client.
+        engine_timeout = XAI_TIMEOUT_SEC if provider == 'xai' else ENGINE_TIMEOUT_SEC
+        if results:
+            engine_timeout = extra_engine_timeout(engine_timeout, first_done, VOTE_WINDOW_SEC)
+            if engine_timeout is None:
+                print(f'signal is ready; skipping {provider} and the engines after it (vote window {VOTE_WINDOW_SEC}s)')
+                break
         sdk_provider = 'openai' if (provider == 'google' and GEMINI_GATEWAY) else provider
         config = DEFAULT_CONFIG.copy()
         config.update(
@@ -696,7 +717,7 @@ def main():
             if INTRADAY_PROMPT:
                 apply_intraday_patch(intraday_text)
             run_state, run_decision = call_with_timeout(
-                graph.propagate, XAI_TIMEOUT_SEC if provider == 'xai' else ENGINE_TIMEOUT_SEC,
+                graph.propagate, engine_timeout,
                 research_ticker, today)
         except Exception as exc:
             reason = safe_reason(exc)
@@ -719,6 +740,8 @@ def main():
         results.append({'provider': provider, 'model': deep_model, 'seconds': seconds,
                         'decision': run_decision, 'text': run_text,
                         'side': run_side, 'resolved': run_resolved})
+        if first_done is None:
+            first_done = time.monotonic()
         notify(f'✅ {ENGINE_NAMES[provider]} تحلیل کرد | {asset}',
                f'مدل: {deep_model}\nرتبه: {run_decision} ← {run_side}\nزمان: {seconds} ثانیه',
                'default', 'white_check_mark')
@@ -874,7 +897,7 @@ def main():
         f'{BAR}\n📊 گزارش عملکرد موتورهای AI و Agentها\n{BAR}\n'
         f'📌 دارایی: {asset} | نماد: {symbol} | تایم‌فریم: {timeframe}\n'
         f"🏦 منبع قیمت: {quote['source']}\n"
-        f"🧠 حالت: {'همهٔ موتورها (با رأی‌گیری)' if run_all else 'اولین موتور موفق'}\n"
+        f"🧠 حالت: {'همهٔ موتورها (با رأی‌گیری)' if len(results) > 1 else 'اولین موتور موفق'}\n"
         + '\n'.join(engine_lines) + '\n'
         f"🌐 مسیر Claude: {GATEWAY_URLS['anthropic'] or 'api.anthropic.com'}\n"
         f'⌛ کل زمان گردش‌کار تا انتشار: {elapsed} ثانیه\n'
