@@ -64,7 +64,57 @@ def flush():
     return first and second
 
 
+FRAMES = (  # timeframe, feed interval, candles shown to the agents, job
+    ('1D', '1d', 15, 'main trend and key support/resistance: overall direction'),
+    ('4H', '4h', 20, 'trend, BOS, CHOCH, supply and demand zones: market structure'),
+    ('1H', '1h', 24, 'possible entry areas, liquidity, structure: finer analysis'),
+    ('15M', '15m', 20, 'break of structure, pullback, liquidity: setup confirmation'),
+    ('5M', '5m', 12, 'entry confirmation and stop-loss placement: entry point'),
+)
+base_instruction = rs.intraday_instruction
+
+
+def candles(symbol, interval, count):
+    data = rs._get('/' + rs.urlquote(symbol, safe='') + '/ohlc', {'interval': interval, 'limit': 200})
+    bars = [b for b in data.get('bars') or [] if not b.get('isOpen')]
+    bars.sort(key=lambda b: b['openTime'])
+    if len(bars) < 30:
+        raise ValueError(f'only {len(bars)} closed bars')
+    ema = {}
+    for span in (9, 21):
+        value = float(bars[0]['close'])
+        for bar in bars[1:]:
+            value += 2 / (span + 1) * (float(bar['close']) - value)
+        ema[span] = value
+    rows = '; '.join(f"{b['openTime'][5:16]} {float(b['high']):g}/{float(b['low']):g}/{float(b['close']):g}"
+                     for b in bars[-count:])
+    return (f"EMA9 {ema[9]:.5g}, EMA21 {ema[21]:.5g}, 50-bar high {max(float(b['high']) for b in bars[-50:]):g}, "
+            f"low {min(float(b['low']) for b in bars[-50:]):g}. Closed bars, time high/low/close: {rows}")
+
+
+def intraday_instruction(symbol, timeframe, quote):
+    parts = [base_instruction(symbol, timeframe, quote),
+             '\n\nMULTI-TIMEFRAME METHOD (mandatory, top-down, overrides the 30-minute weighting above). '
+             'Check 1D, then 4H, 1H, 15M, 5M, using only the verified candles below. Give Buy or Sell only when '
+             '4H structure and 1H agree and 15M and 5M confirm the entry; a trade against the 1D trend needs a '
+             'clear 4H CHOCH. Otherwise, or if a timeframe is unavailable, answer Hold. '
+             'In the Investment Thesis write one short line for each timeframe.']
+    for name, interval, count, job in FRAMES:
+        try:
+            data = candles(symbol, interval, count)
+        except Exception as exc:
+            print(f'{name} candles unavailable: {exc}')
+            data = 'UNAVAILABLE'
+        parts.append(f'\n[{name}] {job}. {data}')
+    return ''.join(parts)
+
+
+rs.intraday_instruction = intraday_instruction
+
+
 def notify(title, body, priority='default', tags=''):
+    if 'شروع تحلیل بازار' in title:
+        body = re.sub(r' و تایم‌فریم \w+', '', body)
     if MARK in body:
         flush()
         pending.update(title=title, body=body, priority=priority, tags=tags, more=[])
