@@ -74,6 +74,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: NORMAL plan uses Claude only
+        if: ${{ github.event.inputs.plan != 'VIP' }}
+        run: |
+          sed -i "/^ENGINE_NAMES = /a PROVIDERS = tuple(p for p in PROVIDERS if p[0] == 'anthropic')" run_signal.py
+          grep -q "^PROVIDERS = tuple(p for p" run_signal.py
+
       - name: Test ntfy
         if: ${{ github.event.inputs.mode == 'ntfy_test' }}
         env:
