@@ -1,7 +1,12 @@
 """Run run_signal, but publish each signal as two right-to-left ntfy messages."""
+import functools
+import json
+import os
 import re
 import sys
 import traceback
+import urllib.parse
+import urllib.request
 
 import run_signal as rs
 
@@ -117,6 +122,25 @@ def make_card(symbol, levels, why):
             f'⚠️ این یک تحلیل است و سود قطعی نیست.\n\n{SIGN}')
 
 
+@functools.lru_cache(maxsize=None)
+def fred_status():
+    """One free FRED request per run. The key is never printed."""
+    key = os.environ.get('FRED_API_KEY', '').strip()
+    if not key:
+        return '❌ داده FRED وصل نیست: کلید به ربات نرسیده'
+    query = urllib.parse.urlencode({'series_id': 'DFF', 'api_key': key, 'file_type': 'json',
+                                    'sort_order': 'desc', 'limit': 1})
+    try:
+        with urllib.request.urlopen('https://api.stlouisfed.org/fred/series/observations?' + query,
+                                    timeout=10) as response:
+            latest = json.load(response)['observations'][0]
+        return f"✅ داده FRED وصل است (نرخ بهرهٔ فدرال: {latest['value']}٪ در {latest['date']})"
+    except Exception as exc:
+        code = getattr(exc, 'code', type(exc).__name__)
+        print(f'FRED check failed: {code}')
+        return f'❌ داده FRED وصل نیست (خطا: {code})'
+
+
 def flush():
     if not pending:
         return True
@@ -140,6 +164,7 @@ def flush():
                 f' | ضرر {price(stop)} | سود {price(target)}\n')
         if weak:
             top += '⚠️ ستاپ ضعیف است؛ اگر عددهای متن زیر فرق دارند، سطوح بالا ملاک است.\n'
+    top += fred_status() + '\n'
     text = tidy('\n'.join(l for l in full.splitlines() if 'LEVELS' not in l.upper()))
     print(head)
     print(text)
