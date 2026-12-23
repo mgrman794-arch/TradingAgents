@@ -1,4 +1,5 @@
 """Run run_signal, but publish each signal as two right-to-left ntfy messages."""
+import datetime as dt
 import functools
 import json
 import os
@@ -98,7 +99,20 @@ def agreed_levels(head, full, symbol):
             live, sell, False, True), ''
 
 
-def make_card(symbol, levels, why):
+FIRST_TARGET = re.compile(r'^\W*(?:هدف|حد سود)\s*(?:ی\s*)?اول[^:\n]{0,40}:\D{0,30}?' + NUM, re.M)
+
+
+def first_target(plan, levels):
+    """First target written in the trade plan, so the card and the plan show the same number."""
+    found = FIRST_TARGET.search(plan.translate(DIGITS).replace('**', ''))
+    if not found or not levels:
+        return None
+    low, high, _, target, _, sell, _, _ = levels
+    value = float(found.group(1))
+    return value if (target < value < low if sell else high < value < target) else None
+
+
+def make_card(symbol, levels, why, first=None):
     if not levels:
         return (f'⏸ Infinity | سیگنال ارسال نشد ⏸\n{LINE}\n\n💎 نماد: {symbol}\n'
                 f'🟡 علت: {why}\n{LINE}\n\n{SIGN}')
@@ -109,9 +123,11 @@ def make_card(symbol, levels, why):
     risk = ('🔥 درجه ریسک: بالا · با حجم کم وارد شوید' if weak
             else '🛡 درجه ریسک: معمول · مدیریت سرمایه الزامی')
     wait = '⏳ ورود فقط وقتی قیمت به محدوده برسد\n' if waiting else ''
+    targets = (f'✅ حد سود ۱: {price(first)} (بستن نیمی)\n🏁 حد سود نهایی: {price(target)}' if first
+               else f'✅ حد سود نهایی: {price(target)}')
     return (f'🚨🔥 سیگنال جدید Infinity 🔥🚨\n{LINE}\n\n💎 نماد: {symbol}\n{side}\n{LINE}\n\n'
             f'🎯 محدودهٔ ورود: {price(low)} تا {price(high)}\n'
-            f'🛑 حد ضرر: {price(stop)}\n✅ حد سود نهایی: {price(target)}\n{LINE}\n\n'
+            f'🛑 حد ضرر: {price(stop)}\n{targets}\n{LINE}\n\n'
             f'{wait}💹 قیمت لحظهٔ ارسال: {price(live)}\n'
             f'⚖️ ریسک به ریوارد: ۱ به {ratio}\n{risk}\n'
             f'⚠️ این یک تحلیل است و سود قطعی نیست.\n\n{SIGN}')
@@ -136,6 +152,62 @@ def fred_status():
         return f'❌ داده FRED وصل نیست (خطا: {code})'
 
 
+CALENDAR_URL = 'https://nfs.faireconomy.media/ff_calendar_thisweek.json'  # ForexFactory, free, no key
+
+
+@functools.lru_cache(maxsize=1)
+def calendar_events():
+    """This week's economic events, or None when the calendar cannot be read."""
+    for attempt in range(2):
+        try:
+            request = urllib.request.Request(CALENDAR_URL, headers={'User-Agent': 'TradingAgents-Signal/1.0'})
+            with urllib.request.urlopen(request, timeout=15) as response:
+                return tuple(json.load(response))
+        except Exception as exc:
+            print(f'calendar attempt {attempt + 1}: {type(exc).__name__} {getattr(exc, "code", "")}')
+    return None
+
+
+def news_report(symbol, now=None):
+    """(warning for the next hour or '', news section for the trade plan).
+
+    Only high-impact events of the currencies that move this symbol. An unreadable
+    calendar is reported as unknown, never as "no news".
+    """
+    events = calendar_events()
+    unknown = '⚠️ تقویم اقتصادی در دسترس نبود؛ پیش از ورود خودتان خبرها را بررسی کنید.'
+    if events is None:
+        return '', f'📰 اخبار امروز\n{unknown}'
+    now = now or dt.datetime.now(rs.TEHRAN)
+    currencies = {'USD'} | {code for code in ('EUR', 'GBP') if code in symbol[:6]}
+    today = []
+    for event in events:
+        try:
+            if event['impact'] != 'High' or event['country'] not in currencies:
+                continue
+            when = dt.datetime.fromisoformat(event['date']).astimezone(rs.TEHRAN)
+        except (KeyError, TypeError, ValueError):
+            continue
+        minutes = (when - now).total_seconds() / 60
+        if when.date() == now.date() or 0 <= minutes <= 60:
+            today.append((when, minutes, f"{when:%H:%M} | {event['country']} | {event.get('title', '')}"))
+    today.sort()
+    if not today:
+        return '', '📰 اخبار امروز\n✅ امروز خبر پرتأثیری برای این نماد در تقویم نیست.'
+    soon = [(minutes, text) for _, minutes, text in today if 0 <= minutes <= 60]
+    warning = ''
+    if soon:
+        warning = ('🚨 هشدار خبر مهم تا یک ساعت آینده\n'
+                   + '\n'.join(f'⏰ {text} (حدود {int(minutes)} دقیقه دیگر)' for minutes, text in soon)
+                   + '\n⚠️ نوسان شدید محتمل است؛ با احتیاط و حجم کم.')
+    lines = [('⏰ ' if 0 <= minutes <= 60 else '✔️ ' if minutes < 0 else '🗓 ') + text
+             for _, minutes, text in today]
+    state = '🔴 امروز خبر پرتأثیر داریم (ساعت تهران):'
+    if not soon:
+        state += '\n✅ تا یک ساعت آینده خبری نیست.'
+    return warning, '📰 اخبار امروز\n' + state + '\n' + '\n'.join(lines)
+
+
 PLAN = re.compile(r'^\W*(?:طرح|برنامه)(?:\u200c?ی)?\s+معامل')
 
 
@@ -151,7 +223,7 @@ def trade_plan(full):
 
 PLAN_ICONS = (  # first match wins, so the longer phrases come first
     ('لغو', '🚫'), ('خروج', '🚪'), ('بدون', '👀'), ('فروش', '🔴'), ('خرید', '🟢'),
-    ('پس از', '🔒'), ('تریگر', '🎯'), ('حد ضرر', '🛑'), ('هدف اول', '🥇'), ('هدف نهایی', '🏁'),
+    ('پس از', '🔒'), ('انتقال', '🔒'), ('تریگر', '🎯'), ('ماشه', '🎯'), ('حد ضرر', '🛑'), ('هدف اول', '🥇'), ('هدف نهایی', '🏁'),
     ('اندازه', '📦'), ('ریسک', '⚖️'), ('نگهداری', '⏰'),
 )
 
@@ -180,17 +252,24 @@ def flush():
     full = '\n'.join([body] + pending['more'])
     symbol = re.search(r'🚨 .*\| (\S+)', head).group(1)
     levels, why = agreed_levels(head, full, symbol)
-    card = make_card(symbol, levels, why)
+    plan = trade_plan(full)
+    card = make_card(symbol, levels, why, first_target(plan, levels))
+    warning, news = news_report(symbol)
+    if warning:
+        card = f'{warning}\n{LINE}\n{card}'
+    print(news)
     print(head)
     print(full)
     print(fred_status())
-    plan = trade_plan(full)
-    parts = []
+    sections = []
     if levels and plan:
         note = '⚠️ اگر عددهای طرح با کارت فرق دارند، کارت ملاک است.\n' if levels[-1] else ''
-        parts = split_message(f'{LINE}\n{note}{pretty_plan(plan)}\n\n{LINE}\n{SIGN}')
+        sections.append(note + pretty_plan(plan))
     elif levels:
         print('trade plan heading not found')
+    sections.append(news)  # sent even when there is no plan
+    body = f'\n\n{LINE}\n'.join(sections)
+    parts = split_message(f'{LINE}\n{body}\n\n{LINE}\n{SIGN}')
     priority = pending['priority']
     pending.clear()
     first = send(f'♾ Infinity | {symbol}', rtl(card), priority, '')
