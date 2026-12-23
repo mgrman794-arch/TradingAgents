@@ -180,7 +180,7 @@ def redact(text):
     """Hide secrets before any text goes to ntfy: exact env values first, then key-like tokens."""
     text = str(text)
     for name in ('ANTHROPIC_API_KEY', 'XAI_API_KEY', 'GOOGLE_API_KEY', 'OPENAI_API_KEY',
-                 'FRED_API_KEY', 'NTFY_TOPIC'):
+                 'FRED_API_KEY', 'NTFY_TOPIC', 'TELEGRAM_BOT_TOKEN'):
         value = env(name)
         if len(value) >= 6:
             text = text.replace(value, '***')
@@ -190,7 +190,41 @@ def safe_reason(exc):
     """One-line, secret-free reason for a failure."""
     return clip(redact(' '.join(f'{type(exc).__name__}: {exc}'.split())), 300)
 
+def telegram_chat():
+    """Chat id sent by the Telegram bot. Empty for runs started on the GitHub site.
+
+    Read from the event file, not an env var, so the id is not printed in the public Actions log.
+    """
+    try:
+        with open(os.environ['GITHUB_EVENT_PATH'], encoding='utf-8') as handle:
+            chat = str((json.load(handle).get('inputs') or {}).get('chat_id') or '').strip()
+    except (KeyError, OSError, ValueError):
+        return ''
+    return chat if re.fullmatch(r'-?\d+', chat) else ''
+
+def send_telegram(chat, title, body):
+    token = env('TELEGRAM_BOT_TOKEN')
+    if not token:
+        print('TELEGRAM_BOT_TOKEN is not configured')
+        return False
+    # Signal cards already carry their own header.
+    text = body if title.startswith('♾') else f'{title}\n\n{body}'
+    data = json.dumps({'chat_id': chat, 'text': clip(text, 4000)}, ensure_ascii=False).encode('utf-8')
+    for attempt in range(3):
+        try:
+            req = Request(f'https://api.telegram.org/bot{token}/sendMessage', data=data, method='POST',
+                          headers={'Content-Type': 'application/json; charset=utf-8'})
+            with urlopen(req, timeout=20) as response:
+                return 200 <= response.status < 300
+        except Exception as exc:
+            print(f'telegram attempt {attempt + 1}: {type(exc).__name__} {getattr(exc, "code", "")}')
+            time.sleep(2)
+    return False
+
 def notify(title, body, priority='default', tags=''):
+    chat = telegram_chat()
+    if chat:
+        return send_telegram(chat, title, body)
     if not TOPIC:
         print('NTFY_TOPIC is not configured')
         return False
