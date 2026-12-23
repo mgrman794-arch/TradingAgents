@@ -248,7 +248,36 @@ def candles(symbol, interval, count):
             f"low {min(float(b['low']) for b in bars[-50:]):g}. Closed bars, time high/low/close: {rows}")
 
 
+NO_FORCED_TOOL = 'claude-sonnet-5-6'
+
+
+def skip_failing_structured_call():
+    """Ask Sonnet 5.6 for free text straight away, so each manager is paid for once.
+
+    It rejects the forced tool call behind structured output, so TradingAgents paid for that
+    attempt and then asked again as free text. Raising NotImplementedError here is the
+    library's own signal to skip structured output.
+    """
+    try:
+        from tradingagents.llm_clients.anthropic_client import NormalizedChatAnthropic as chat
+    except ImportError as exc:
+        print(f'structured-output patch not applied: {exc}')
+        return
+    if getattr(chat, '_skips_forced_tool', False):
+        return
+    original = chat.with_structured_output
+
+    def with_structured_output(self, *args, **kwargs):
+        if str(self.model).startswith(NO_FORCED_TOOL):
+            raise NotImplementedError(f'{self.model} does not support forced tool calling')
+        return original(self, *args, **kwargs)
+
+    chat.with_structured_output = with_structured_output
+    chat._skips_forced_tool = True
+
+
 def intraday_instruction(symbol, timeframe, quote):
+    skip_failing_structured_call()  # runs after the library import, before the agents are built
     parts = [base_instruction(symbol, timeframe, quote),
              '\n\nMULTI-TIMEFRAME METHOD (mandatory, top-down, overrides the 30-minute weighting above). '
              'Check 1D, then 4H, 1H, 15M, 5M, using only the verified candles below. A signal is always required: '
