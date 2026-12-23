@@ -409,6 +409,8 @@ def cost_report():
         lines.append(f'🤖 {model}\n📞 {len(rows)} تماس | 📥 {sum(r[1] for r in rows):,} | 📤 {sum(r[2] for r in rows):,} توکن\n'
                      + (f'💵 {cost:,.0f} تومان' if None not in costs else '💵 قیمت این مدل ثبت نشده'))
     note = '\nℹ️ فقط تماس‌های Claude حساب شده است.' if rs.env('TA_PLAN').upper() == 'VIP' else ''
+    if rs.analyst_status:
+        note += '\n🧩 تحلیلگرها: ' + ' '.join(('✅ ' if ok else '❌ ') + name for name, ok in rs.analyst_status.items())
     return (f"💰 هزینهٔ اجرا | {rs.env('TA_ASSET') or 'GOLD'} | {rs.env('TA_PLAN') or 'NORMAL'}\n{LINE}\n"
             + '\n\n'.join(lines)
             + f"\n{LINE}\n🧾 جمع تقریبی: {total:,.0f} تومان{' (ناقص)' if unpriced else ''}{note}")
