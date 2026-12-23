@@ -54,51 +54,67 @@ LEVELS = re.compile(r'LEVELS\W*entry\s*=\s*' + NUM + r'\s*(?:-|–|—|to|تا)\
 
 
 def agreed_levels(head, full, symbol):
-    """The models' own levels, checked against a live quote taken right before sending."""
-    if 'Entry zone:' not in head:
-        return None, ('بازار در وضعیت خنثی است' if 'neutral direction' in head else 'شرایط ورود تأیید نشد')
-    found = LEVELS.findall(full.translate(DIGITS))
-    if not found:
-        return None, 'مدل سطوح مشخصی اعلام نکرد'
-    first, second, stop, target = map(float, found[-1])
-    low, high = sorted((first, second))
-    sell = '(SELL)' in head
-    mid = (low + high) / 2
-    ordered = target < low and high < stop if sell else stop < low and high < target
-    if not ordered or abs(target - mid) < abs(mid - stop):
-        return None, 'سطوح تحلیل با جهت یا نسبت ریسک سازگار نیست'
+    """Always returns a direction and levels when there is a fresh live price.
+
+    Models' own levels are used when they are coherent; otherwise levels come from 15M ATR
+    and the card says the setup is weak. Without a live price nothing is published.
+    """
     try:
         quote = rs.first_quote([symbol], '30m')[1]
-        live = float(quote['bid' if sell else 'ask'])
-        fresh = quote['state'] == 'open' and float(quote['age']) <= 120
+        bid, ask = float(quote['bid']), float(quote['ask'])
+        if quote['state'] != 'open' or float(quote['age']) > 120:
+            raise ValueError('market closed or stale quote')
     except Exception as exc:
         print(f'live quote failed: {exc}')
-        fresh = False
-    if not fresh:
         return None, 'قیمت لحظه‌ای در دسترس نیست'
-    slack = 0.2 * abs(mid - stop)
-    inside_trade = target < live < stop if sell else stop < live < target
-    print(f'live {live} | zone {low}-{high} | stop {stop} | target {target}')
-    if not inside_trade or not low - slack <= live <= high + slack:
-        return None, f'قیمت لحظه‌ای ({price(live)}) از محدودهٔ ورود فاصله گرفت'
-    return (low, high, stop, target, live, sell), ''
+    rated = 'SELL' if '(SELL)' in head else 'BUY' if '(BUY)' in head else None
+    found = LEVELS.findall(full.translate(DIGITS))
+    if found:
+        first, second, stop, target = map(float, found[-1])
+        low, high = sorted((first, second))
+        sell = rated == 'SELL' if rated else target < stop
+        mid = (low + high) / 2
+        live = bid if sell else ask
+        ordered = target < low and high < stop if sell else stop < low and high < target
+        alive = target < live < stop if sell else stop < live < target
+        near = abs(live - mid) <= abs(mid - stop)
+        if ordered and alive and near and abs(target - mid) >= abs(mid - stop):
+            waiting = not low <= live <= high
+            return (low, high, stop, target, live, sell, waiting, rated is None), ''
+    bars = rs._get('/' + rs.urlquote(symbol, safe='') + '/ohlc', {'interval': '15m', 'limit': 50}).get('bars') or []
+    bars = sorted((b for b in bars if not b.get('isOpen')), key=lambda b: b['openTime'])[-15:]
+    ranges = [max(float(b['high']), float(a['close'])) - min(float(b['low']), float(a['close']))
+              for a, b in zip(bars, bars[1:])]
+    if not ranges:
+        return None, 'داده‌ی کندل در دسترس نیست'
+    atr = sum(ranges) / len(ranges)
+    if rated:
+        sell = rated == 'SELL'
+    else:
+        sell = float(bars[-1]['close']) < sum(float(b['close']) for b in bars) / len(bars)
+    live = bid if sell else ask
+    way = -1 if sell else 1
+    return (live - atr / 4, live + atr / 4, live - way * atr, live + way * 1.5 * atr,
+            live, sell, False, True), ''
 
 
 def make_card(symbol, levels, why):
     if not levels:
-        return (f'⏸ Infinity | فعلاً بدون سیگنال ⏸\n{LINE}\n\n💎 نماد: {symbol}\n'
-                f'🟡 وضعیت: صبر · {why}\n{LINE}\n\n'
-                f'🛡 حفظ سرمایه هم بخشی از معامله‌گری است.\n\n{SIGN}')
-    low, high, stop, target, live, sell = levels
+        return (f'⏸ Infinity | سیگنال ارسال نشد ⏸\n{LINE}\n\n💎 نماد: {symbol}\n'
+                f'🟡 علت: {why}\n{LINE}\n\n{SIGN}')
+    low, high, stop, target, live, sell, waiting, weak = levels
     entry = (low + high) / 2
     ratio = f'{abs(target - entry) / abs(entry - stop):.1f}'.translate(str.maketrans('0123456789.', '۰۱۲۳۴۵۶۷۸۹٫'))
     side = '🔴 نوع معامله: SELL · فروش 📉' if sell else '🟢 نوع معامله: BUY · خرید 📈'
+    risk = ('🔥 درجه ریسک: بالا · با حجم کم وارد شوید' if weak
+            else '🛡 درجه ریسک: معمول · مدیریت سرمایه الزامی')
+    wait = '⏳ ورود فقط وقتی قیمت به محدوده برسد\n' if waiting else ''
     return (f'🚨🔥 سیگنال جدید Infinity 🔥🚨\n{LINE}\n\n💎 نماد: {symbol}\n{side}\n{LINE}\n\n'
             f'🎯 محدودهٔ ورود: {price(low)} تا {price(high)}\n'
             f'🛑 حد ضرر: {price(stop)}\n✅ حد سود ۱: {price(target)}\n{LINE}\n\n'
-            f'💹 قیمت لحظهٔ ارسال: {price(live)}\n'
-            f'⚖️ ریسک به ریوارد: ۱ به {ratio}\n'
-            f'⚠️ مدیریت ریسک را رعایت کنید؛ این یک تحلیل است و سود قطعی نیست.\n\n{SIGN}')
+            f'{wait}💹 قیمت لحظهٔ ارسال: {price(live)}\n'
+            f'⚖️ ریسک به ریوارد: ۱ به {ratio}\n{risk}\n'
+            f'⚠️ این یک تحلیل است و سود قطعی نیست.\n\n{SIGN}')
 
 
 def flush():
@@ -117,7 +133,13 @@ def flush():
            f'\n⏳ افق زمانی (Time Horizon): {field(full, "Time Horizon")}\n\n{SIGN}')
     top = f'📊 تحلیل سیگنال | {symbol}\n{LINE}\n'
     if not levels:
-        top += f'⏸ سیگنال صادر نشد: {why}\nمتن زیر فقط تحلیل است، نه دستور ورود.\n'
+        top += f'⏸ سیگنال ارسال نشد: {why}\n'
+    else:
+        low, high, stop, target, _, sell, _, weak = levels
+        top += (f'📍 سطوح سیگنال: {"فروش" if sell else "خرید"} | ورود {price(low)} تا {price(high)}'
+                f' | ضرر {price(stop)} | سود {price(target)}\n')
+        if weak:
+            top += '⚠️ ستاپ ضعیف است؛ اگر عددهای متن زیر فرق دارند، سطوح بالا ملاک است.\n'
     text = tidy('\n'.join(l for l in full.splitlines() if 'LEVELS' not in l.upper()))
     print(head)
     print(text)
@@ -170,12 +192,12 @@ def candles(symbol, interval, count):
 def intraday_instruction(symbol, timeframe, quote):
     parts = [base_instruction(symbol, timeframe, quote),
              '\n\nMULTI-TIMEFRAME METHOD (mandatory, top-down, overrides the 30-minute weighting above). '
-             'Check 1D, then 4H, 1H, 15M, 5M, using only the verified candles below. Give Buy or Sell only when '
-             '4H structure and 1H agree and 15M and 5M confirm the entry; a trade against the 1D trend needs a '
-             'clear 4H CHOCH. Otherwise, or if a timeframe is unavailable, answer Hold. '
+             'Check 1D, then 4H, 1H, 15M, 5M, using only the verified candles below. A signal is always required: '
+             'the rating must be Buy or Sell, never Hold. Pick the side with the stronger 4H, 1H, 15M and 5M '
+             'evidence, and say plainly in the text when the setup is weak or goes against the 1D trend. '
              'In the Investment Thesis write one short line for each timeframe.',
              f'\nAll prices must be {symbol} spot prices from this data, never GC=F futures. '
-             'If the rating is Buy or Sell, the Executive Summary must end with one separate line exactly like '
+             'The Executive Summary must end with one separate line exactly like '
              '"LEVELS: entry=LOW-HIGH; stop=PRICE; target=PRICE" (Western digits, target at least as far as stop). '
              'These levels are published as the signal: use the same numbers everywhere in your text.']
     for name, interval, count, job in FRAMES:
@@ -189,6 +211,10 @@ def intraday_instruction(symbol, timeframe, quote):
 
 
 rs.intraday_instruction = intraday_instruction
+rs.TREND_GATE = False
+if hasattr(rs, 'SCHEMA_INTRADAY'):
+    rs.SCHEMA_INTRADAY['rating'] = ('The rating for a trade held a few hours: Buy or Sell only. Never Hold, '
+                                    'Overweight or Underweight. Choose the side with the stronger evidence.')
 
 
 def notify(title, body, priority='default', tags=''):
