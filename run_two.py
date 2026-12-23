@@ -355,7 +355,81 @@ def skip_failing_structured_call():
     chat._skips_forced_tool = True
 
 
+# 1xAi list prices in toman per million tokens (input, output), read 2026-12-23.
+# Update them when the gateway changes its prices; the report is an estimate.
+PRICES_TOMAN = {'claude-sonnet-5-6': (586_800, 2_934_000), 'claude-haiku-5-5': (29_340, 146_700)}
+usage = []  # one (model, input, output, cache read, cache write) per Claude call; append is thread-safe
+
+
+def track_usage():
+    """Record the tokens of every Claude call, so the run can report what it cost."""
+    try:
+        from tradingagents.llm_clients.anthropic_client import NormalizedChatAnthropic as chat
+    except ImportError as exc:
+        print(f'usage tracking not applied: {exc}')
+        return
+    if getattr(chat, '_tracks_usage', False):
+        return
+    original = chat.invoke
+
+    def invoke(self, *args, **kwargs):
+        message = original(self, *args, **kwargs)
+        meta = getattr(message, 'usage_metadata', None) or {}
+        details = meta.get('input_token_details') or {}
+        written = sum(value or 0 for key, value in details.items() if key.startswith(('cache_creation', 'ephemeral')))
+        usage.append((str(self.model), meta.get('input_tokens', 0), meta.get('output_tokens', 0),
+                      details.get('cache_read', 0) or 0, written))
+        return message
+
+    chat.invoke = invoke
+    chat._tracks_usage = True
+
+
+def call_cost(model, tokens_in, tokens_out, read, written):
+    """Toman for one call, or None for a model without a known price."""
+    name = next((key for key in PRICES_TOMAN if model.startswith(key)), None)
+    if not name:
+        return None
+    price_in, price_out = PRICES_TOMAN[name]
+    # Anthropic's cache ratios, and Haiku 5.5 costs 5x for prompts above 100K tokens.
+    read_ratio = 0.05 if 'sonnet' in name else 0.1
+    step = 5 if 'haiku' in name and tokens_in > 100_000 else 1
+    plain = max(0, tokens_in - read - written)
+    return step * (price_in * (plain + read_ratio * read + 1.25 * written) + price_out * tokens_out) / 1_000_000
+
+
+def cost_report():
+    lines, total, unpriced = [], 0.0, False
+    for model in sorted({row[0] for row in usage}):
+        rows = [row for row in usage if row[0] == model]
+        costs = [call_cost(*row) for row in rows]
+        unpriced = unpriced or None in costs
+        cost = sum(value or 0 for value in costs)
+        total += cost
+        lines.append(f'🤖 {model}\n📞 {len(rows)} تماس | 📥 {sum(r[1] for r in rows):,} | 📤 {sum(r[2] for r in rows):,} توکن\n'
+                     + (f'💵 {cost:,.0f} تومان' if None not in costs else '💵 قیمت این مدل ثبت نشده'))
+    note = '\nℹ️ فقط تماس‌های Claude حساب شده است.' if rs.env('TA_PLAN').upper() == 'VIP' else ''
+    return (f"💰 هزینهٔ اجرا | {rs.env('TA_ASSET') or 'GOLD'} | {rs.env('TA_PLAN') or 'NORMAL'}\n{LINE}\n"
+            + '\n\n'.join(lines)
+            + f"\n{LINE}\n🧾 جمع تقریبی: {total:,.0f} تومان{' (ناقص)' if unpriced else ''}{note}")
+
+
+def send_cost_report():
+    """To the admin only, never to a subscriber who started the run."""
+    if not usage:
+        return
+    text = cost_report()
+    print(text)
+    admin = rs.env('ADMIN_CHAT_ID')
+    title, body = text.split('\n', 1)
+    if admin:
+        rs.send_telegram(admin, title, rtl(body))
+    elif not rs.telegram_chat():  # started on the GitHub site: ntfy is private to the owner
+        send(title, rtl(body), 'low', '')
+
+
 def intraday_instruction(symbol, timeframe, quote):
+    track_usage()
     skip_failing_structured_call()  # runs after the library import, before the agents are built
     parts = [base_instruction(symbol, timeframe, quote),
              '\n\nMULTI-TIMEFRAME METHOD (mandatory, top-down, overrides the 30-minute weighting above). '
@@ -418,7 +492,10 @@ if __name__ == '__main__':
         try:
             rs.main()
         finally:
-            flush()
+            try:
+                flush()
+            finally:
+                send_cost_report()  # also after a failed run: the tokens were still paid for
     except SystemExit:
         raise
     except Exception as exc:
