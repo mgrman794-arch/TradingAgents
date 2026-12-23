@@ -203,4 +203,4 @@ jobs:
 
           TRADINGAGENTS_OUTPUT_LANGUAGE: Persian
           TRADINGAGENTS_NO_UPDATE_CHECK: "1"
-        run: python run_signal.py
+        run: python run_two.py
