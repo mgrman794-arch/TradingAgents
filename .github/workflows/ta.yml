@@ -18,9 +18,14 @@ on:
         type: choice
         default: NORMAL
         options: [NORMAL, VIP]
+      chat_id:
+        description: "فقط برای ربات تلگرام؛ خالی بماند نتیجه به ntfy می‌رود"
+        type: string
+        required: false
+        default: ''
 
 concurrency:
-  group: tradingagents-${{ github.event.inputs.asset || 'GOLD' }}-${{ github.event.inputs.plan || 'NORMAL' }}
+  group: tradingagents-${{ github.event.inputs.asset || 'GOLD' }}-${{ github.event.inputs.plan || 'NORMAL' }}-${{ github.event.inputs.chat_id || 'site' }}
   cancel-in-progress: false
 
 permissions:
@@ -41,6 +46,7 @@ jobs:
         if: ${{ github.event.inputs.mode == 'run' && github.event.inputs.asset != 'ALL' }}
         env:
           TA_ASSET: ${{ github.event.inputs.asset || 'GOLD' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           NTFY_SERVER: ${{ vars.NTFY_SERVER }}
         run: |
@@ -132,6 +138,7 @@ jobs:
           ANTHROPIC_BASE_URL: ${{ vars.ANTHROPIC_BASE_URL || (startsWith(secrets.ANTHROPIC_API_KEY, '1xai-') && 'https://1xai.ir/anthropic') || '' }}
           TA_GEMINI_VIA_1XAI: ${{ vars.TA_GEMINI_VIA_1XAI }}
           FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           NTFY_SERVER: ${{ vars.NTFY_SERVER }}
           TA_ASSET: ${{ github.event.inputs.asset || 'GOLD' }}
