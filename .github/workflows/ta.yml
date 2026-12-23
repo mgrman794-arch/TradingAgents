@@ -13,11 +13,6 @@ on:
         type: choice
         default: GOLD
         options: [GOLD, XAUT, GBPUSD, EURUSD, NASDAQ, DOW, BTC, ETH, SOL, TRX, XRP, DOGE, ADA, ALL, ALL_LIST, ALL_CRYPTO, ALL_FOREX]
-      minutes:
-        description: "انتظار دریافت سیگنال (دقیقه)"
-        type: choice
-        default: "30"
-        options: ["10", "20", "30", "40", "50", "60"]
       plan:
         description: "پلن اجرا (NORMAL = کم‌هزینه، VIP = دقیق‌تر)"
         type: choice
@@ -25,7 +20,7 @@ on:
         options: [NORMAL, VIP]
 
 concurrency:
-  group: tradingagents-${{ github.event.inputs.asset || 'GOLD' }}-${{ github.event.inputs.minutes || '30' }}-${{ github.event.inputs.plan || 'NORMAL' }}
+  group: tradingagents-${{ github.event.inputs.asset || 'GOLD' }}-${{ github.event.inputs.plan || 'NORMAL' }}
   cancel-in-progress: false
 
 permissions:
@@ -141,9 +136,8 @@ jobs:
           NTFY_SERVER: ${{ vars.NTFY_SERVER }}
           TA_ASSET: ${{ github.event.inputs.asset || 'GOLD' }}
 
-          # plan and window
+          # plan and timeframe
           TA_PLAN: ${{ github.event.inputs.plan || 'NORMAL' }}
-          TA_SIGNAL_WINDOW_MINUTES: ${{ github.event.inputs.minutes || '30' }}
           TA_TIMEFRAME: "30m"
           TA_TIMEFRAMES: "30m"
 
