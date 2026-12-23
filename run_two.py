@@ -38,29 +38,70 @@ def tidy(text):
     return re.sub(r'\n{3,}', '\n\n', '\n'.join(out)).strip()
 
 
+LINE = '━━━━━━━━━━━━━━'
+SIGN = '♾ Infinity'
+
+
+def price(value):
+    number = float(value)
+    return f'{number:.2f}' if abs(number) >= 100 else f'{number:.5f}'
+
+
+def make_card(head):
+    """Channel-ready card; returns (symbol, text). Levels are copied from the bot, never invented."""
+    symbol = re.search(r'🚨 .*\| (\S+)', head).group(1)
+    zone = re.search(r'Entry zone: ([\d.]+) – ([\d.]+)', head)
+    if not zone:
+        why = ('بازار در وضعیت خنثی است' if 'neutral direction' in head
+               else 'شرایط ورود تأیید نشد')
+        return symbol, (f'⏸ Infinity | فعلاً بدون سیگنال ⏸\n{LINE}\n\n💎 نماد: {symbol}\n'
+                        f'🟡 وضعیت: صبر · {why}\n{LINE}\n\n'
+                        f'🛡 حفظ سرمایه هم بخشی از معامله‌گری است.\n\n{SIGN}')
+    sell = '(SELL)' in head
+    low, high = map(float, zone.groups())
+    stop = float(re.search(r'Stop Loss: ([\d.]+)', head).group(1))
+    target = float(re.search(r'TP1: ([\d.]+)', head).group(1))
+    entry = (low + high) / 2
+    ratio = f'{abs(target - entry) / abs(entry - stop):.1f}'.translate(str.maketrans('0123456789.', '۰۱۲۳۴۵۶۷۸۹٫'))
+    side = '🔴 نوع معامله: SELL · فروش 📉' if sell else '🟢 نوع معامله: BUY · خرید 📈'
+    return symbol, (f'🚨🔥 سیگنال جدید Infinity 🔥🚨\n{LINE}\n\n💎 نماد: {symbol}\n{side}\n{LINE}\n\n'
+                    f'🎯 محدودهٔ ورود: {price(low)} تا {price(high)}\n'
+                    f'🛑 حد ضرر: {price(stop)}\n✅ حد سود ۱: {price(target)}\n{LINE}\n\n'
+                    f'⚖️ ریسک به ریوارد: ۱ به {ratio}\n'
+                    f'⚠️ مدیریت ریسک را رعایت کنید؛ این یک تحلیل است و سود قطعی نیست.\n\n{SIGN}')
+
+
 def flush():
     if not pending:
         return True
     head, body = pending['body'].split(MARK, 1)
-    body, _, footer = body.rpartition('\n\n⚠️')
+    body = body.rpartition('\n\n⚠️')[0]
     full = '\n'.join([body] + pending['more'])
-    card = head.rstrip().rstrip(rs.BAR).rstrip() + '\n\n⚠️' + footer
-    end = (f'\n{rs.BAR}\n🎯 هدف قیمتی (Price Target): {field(full, "Price Target")}'
-           f'\n⏳ افق زمانی (Time Horizon): {field(full, "Time Horizon")}')
-    top = f'📝 توضیحات سیگنال\n{rs.BAR}\n'
+    symbol, card = make_card(head)
+    flags = re.findall(r'^🔻 (.+?) \(-1\)$', head, re.M)
+    risks = '\n'.join(f'• {flag}' for flag in flags)
+    end = (f'\n{LINE}\n' + (f'🚩 نکات ریسک:\n{risks}\n{LINE}\n' if flags else '')
+           + f'🎯 هدف قیمتی (Price Target): {field(full, "Price Target")}'
+           f'\n⏳ افق زمانی (Time Horizon): {field(full, "Time Horizon")}\n\n{SIGN}')
+    top = f'📊 تحلیل سیگنال | {symbol}\n{LINE}\n'
     text = tidy(full)
+    print(head)
     print(text)
-    note = '\n… (متن کامل در لاگ Actions)'
+    text = re.sub(r'^(موتور|رأی موتورها):.*\n?', '', text, flags=re.M).strip()
+    for emoji, label in (('🧭', 'رتبه'), ('📌', 'جمع‌بندی'), ('🔍', 'دلایل و توضیحات')):
+        text = text.replace('▪️ ' + label + ':', emoji + ' ' + label + ':')
+    for en, fa in (('Sell', 'فروش'), ('Buy', 'خرید'), ('Hold', 'صبر')):
+        text = re.sub(r'(رتبه:\s*)' + en + r'\b', r'\g<1>' + fa, text, flags=re.I)
     kept = text.splitlines()
     cut = False
-    while kept and len(rtl(top + '\n'.join(kept) + note + end).encode('utf-8')) > 3800:
+    while kept and len(rtl(top + '\n'.join(kept) + '\n…' + end).encode('utf-8')) > 3800:
         kept.pop()
         cut = True
-    explain = top + '\n'.join(kept) + (note if cut else '') + end
-    title, priority, tags = pending['title'], pending['priority'], pending['tags']
+    explain = top + '\n'.join(kept) + ('\n…' if cut else '') + end
+    priority = pending['priority']
     pending.clear()
-    first = send(title, rtl(card), priority, tags)
-    second = send('📝 توضیحات | ' + title, rtl(explain), 'default', 'page_facing_up')
+    first = send(f'♾ Infinity | {symbol}', rtl(card), priority, '')
+    second = send(f'📊 تحلیل | {symbol}', rtl(explain), 'default', '')
     return first and second
 
 
@@ -115,6 +156,8 @@ rs.intraday_instruction = intraday_instruction
 def notify(title, body, priority='default', tags=''):
     if 'شروع تحلیل بازار' in title:
         body = re.sub(r' و تایم‌فریم \w+', '', body)
+        title, tags = '♾ Infinity', ''
+        body = f'🔎 بررسی بازار آغاز شد\n{LINE}\n💎 {body.rstrip(".")}\n⏳ نتیجه به‌زودی اعلام می‌شود.\n\n{SIGN}'
     if MARK in body:
         flush()
         pending.update(title=title, body=body, priority=priority, tags=tags, more=[])
