@@ -47,28 +47,58 @@ def price(value):
     return f'{number:.2f}' if abs(number) >= 100 else f'{number:.5f}'
 
 
-def make_card(head):
-    """Channel-ready card; returns (symbol, text). Levels are copied from the bot, never invented."""
-    symbol = re.search(r'🚨 .*\| (\S+)', head).group(1)
-    zone = re.search(r'Entry zone: ([\d.]+) – ([\d.]+)', head)
-    if not zone:
-        why = ('بازار در وضعیت خنثی است' if 'neutral direction' in head
-               else 'شرایط ورود تأیید نشد')
-        return symbol, (f'⏸ Infinity | فعلاً بدون سیگنال ⏸\n{LINE}\n\n💎 نماد: {symbol}\n'
-                        f'🟡 وضعیت: صبر · {why}\n{LINE}\n\n'
-                        f'🛡 حفظ سرمایه هم بخشی از معامله‌گری است.\n\n{SIGN}')
+DIGITS = str.maketrans('۰۱۲۳۴۵۶۷۸۹٫', '0123456789.', ',٬')
+NUM = r'(\d+(?:\.\d+)?)'
+LEVELS = re.compile(r'LEVELS\W*entry\s*=\s*' + NUM + r'\s*(?:-|–|—|to|تا)\s*' + NUM
+                    + r'\s*;\s*stop\s*=\s*' + NUM + r'\s*;\s*target\s*=\s*' + NUM, re.I)
+
+
+def agreed_levels(head, full, symbol):
+    """The models' own levels, checked against a live quote taken right before sending."""
+    if 'Entry zone:' not in head:
+        return None, ('بازار در وضعیت خنثی است' if 'neutral direction' in head else 'شرایط ورود تأیید نشد')
+    found = LEVELS.findall(full.translate(DIGITS))
+    if not found:
+        return None, 'مدل سطوح مشخصی اعلام نکرد'
+    first, second, stop, target = map(float, found[-1])
+    low, high = sorted((first, second))
     sell = '(SELL)' in head
-    low, high = map(float, zone.groups())
-    stop = float(re.search(r'Stop Loss: ([\d.]+)', head).group(1))
-    target = float(re.search(r'TP1: ([\d.]+)', head).group(1))
+    mid = (low + high) / 2
+    ordered = target < low and high < stop if sell else stop < low and high < target
+    if not ordered or abs(target - mid) < abs(mid - stop):
+        return None, 'سطوح تحلیل با جهت یا نسبت ریسک سازگار نیست'
+    try:
+        quote = rs.first_quote([symbol], '30m')[1]
+        live = float(quote['bid' if sell else 'ask'])
+        fresh = quote['state'] == 'open' and float(quote['age']) <= 120
+    except Exception as exc:
+        print(f'live quote failed: {exc}')
+        fresh = False
+    if not fresh:
+        return None, 'قیمت لحظه‌ای در دسترس نیست'
+    slack = 0.2 * abs(mid - stop)
+    inside_trade = target < live < stop if sell else stop < live < target
+    print(f'live {live} | zone {low}-{high} | stop {stop} | target {target}')
+    if not inside_trade or not low - slack <= live <= high + slack:
+        return None, f'قیمت لحظه‌ای ({price(live)}) از محدودهٔ ورود فاصله گرفت'
+    return (low, high, stop, target, live, sell), ''
+
+
+def make_card(symbol, levels, why):
+    if not levels:
+        return (f'⏸ Infinity | فعلاً بدون سیگنال ⏸\n{LINE}\n\n💎 نماد: {symbol}\n'
+                f'🟡 وضعیت: صبر · {why}\n{LINE}\n\n'
+                f'🛡 حفظ سرمایه هم بخشی از معامله‌گری است.\n\n{SIGN}')
+    low, high, stop, target, live, sell = levels
     entry = (low + high) / 2
     ratio = f'{abs(target - entry) / abs(entry - stop):.1f}'.translate(str.maketrans('0123456789.', '۰۱۲۳۴۵۶۷۸۹٫'))
     side = '🔴 نوع معامله: SELL · فروش 📉' if sell else '🟢 نوع معامله: BUY · خرید 📈'
-    return symbol, (f'🚨🔥 سیگنال جدید Infinity 🔥🚨\n{LINE}\n\n💎 نماد: {symbol}\n{side}\n{LINE}\n\n'
-                    f'🎯 محدودهٔ ورود: {price(low)} تا {price(high)}\n'
-                    f'🛑 حد ضرر: {price(stop)}\n✅ حد سود ۱: {price(target)}\n{LINE}\n\n'
-                    f'⚖️ ریسک به ریوارد: ۱ به {ratio}\n'
-                    f'⚠️ مدیریت ریسک را رعایت کنید؛ این یک تحلیل است و سود قطعی نیست.\n\n{SIGN}')
+    return (f'🚨🔥 سیگنال جدید Infinity 🔥🚨\n{LINE}\n\n💎 نماد: {symbol}\n{side}\n{LINE}\n\n'
+            f'🎯 محدودهٔ ورود: {price(low)} تا {price(high)}\n'
+            f'🛑 حد ضرر: {price(stop)}\n✅ حد سود ۱: {price(target)}\n{LINE}\n\n'
+            f'💹 قیمت لحظهٔ ارسال: {price(live)}\n'
+            f'⚖️ ریسک به ریوارد: ۱ به {ratio}\n'
+            f'⚠️ مدیریت ریسک را رعایت کنید؛ این یک تحلیل است و سود قطعی نیست.\n\n{SIGN}')
 
 
 def flush():
@@ -77,14 +107,18 @@ def flush():
     head, body = pending['body'].split(MARK, 1)
     body = body.rpartition('\n\n⚠️')[0]
     full = '\n'.join([body] + pending['more'])
-    symbol, card = make_card(head)
+    symbol = re.search(r'🚨 .*\| (\S+)', head).group(1)
+    levels, why = agreed_levels(head, full, symbol)
+    card = make_card(symbol, levels, why)
     flags = re.findall(r'^🔻 (.+?) \(-1\)$', head, re.M)
     risks = '\n'.join(f'• {flag}' for flag in flags)
     end = (f'\n{LINE}\n' + (f'🚩 نکات ریسک:\n{risks}\n{LINE}\n' if flags else '')
-           + f'🎯 هدف قیمتی (Price Target): {field(full, "Price Target")}'
+           + f'🎯 هدف قیمتی (Price Target): {price(levels[3]) if levels else "—"}'
            f'\n⏳ افق زمانی (Time Horizon): {field(full, "Time Horizon")}\n\n{SIGN}')
     top = f'📊 تحلیل سیگنال | {symbol}\n{LINE}\n'
-    text = tidy(full)
+    if not levels:
+        top += f'⏸ سیگنال صادر نشد: {why}\nمتن زیر فقط تحلیل است، نه دستور ورود.\n'
+    text = tidy('\n'.join(l for l in full.splitlines() if 'LEVELS' not in l.upper()))
     print(head)
     print(text)
     text = re.sub(r'^(موتور|رأی موتورها):.*\n?', '', text, flags=re.M).strip()
@@ -139,7 +173,11 @@ def intraday_instruction(symbol, timeframe, quote):
              'Check 1D, then 4H, 1H, 15M, 5M, using only the verified candles below. Give Buy or Sell only when '
              '4H structure and 1H agree and 15M and 5M confirm the entry; a trade against the 1D trend needs a '
              'clear 4H CHOCH. Otherwise, or if a timeframe is unavailable, answer Hold. '
-             'In the Investment Thesis write one short line for each timeframe.']
+             'In the Investment Thesis write one short line for each timeframe.',
+             f'\nAll prices must be {symbol} spot prices from this data, never GC=F futures. '
+             'If the rating is Buy or Sell, the Executive Summary must end with one separate line exactly like '
+             '"LEVELS: entry=LOW-HIGH; stop=PRICE; target=PRICE" (Western digits, target at least as far as stop). '
+             'These levels are published as the signal: use the same numbers everywhere in your text.']
     for name, interval, count, job in FRAMES:
         try:
             data = candles(symbol, interval, count)
