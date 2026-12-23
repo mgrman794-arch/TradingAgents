@@ -148,17 +148,34 @@ def flush():
         text = text.replace('▪️ ' + label + ':', emoji + ' ' + label + ':')
     for en, fa in (('Sell', 'فروش'), ('Buy', 'خرید'), ('Hold', 'صبر')):
         text = re.sub(r'(رتبه:\s*)' + en + r'\b', r'\g<1>' + fa, text, flags=re.I)
-    kept = text.splitlines()
-    cut = False
-    while kept and len(rtl(top + '\n'.join(kept) + '\n…' + end).encode('utf-8')) > 3800:
-        kept.pop()
-        cut = True
-    explain = top + '\n'.join(kept) + ('\n…' if cut else '') + end
+    parts = split_message(top + text + end)
     priority = pending['priority']
     pending.clear()
     first = send(f'♾ Infinity | {symbol}', rtl(card), priority, '')
-    second = send(f'📊 تحلیل | {symbol}', rtl(explain), 'default', '')
-    return first and second
+    sent = [first]
+    for number, part in enumerate(parts, 1):
+        label = f' ({number}/{len(parts)})' if len(parts) > 1 else ''
+        sent.append(send(f'📊 تحلیل{label} | {symbol}', rtl(part), 'default', ''))
+    return all(sent)
+
+
+def split_message(text, limit=3800):
+    """Cut at line ends so every ntfy message fits and nothing is dropped."""
+    parts, current = [], ''
+    for line in text.splitlines():
+        while len(rtl(line).encode('utf-8')) > limit:
+            cut = line.rfind(' ', 0, 1200)
+            cut = cut if cut > 0 else 1200
+            parts += [current] if current else []
+            parts.append(line[:cut])
+            current, line = '', line[cut:].lstrip()
+        joined = current + '\n' + line if current else line
+        if len(rtl(joined).encode('utf-8')) > limit:
+            parts.append(current)
+            current = line
+        else:
+            current = joined
+    return parts + ([current] if current.strip() else [])
 
 
 FRAMES = (  # timeframe, feed interval, candles shown to the agents, job
@@ -199,7 +216,12 @@ def intraday_instruction(symbol, timeframe, quote):
              f'\nAll prices must be {symbol} spot prices from this data, never GC=F futures. '
              'The Executive Summary must end with one separate line exactly like '
              '"LEVELS: entry=LOW-HIGH; stop=PRICE; target=PRICE" (Western digits, target at least as far as stop). '
-             'These levels are published as the signal: use the same numbers everywhere in your text.']
+             'These levels are published as the signal: use the same numbers everywhere in your text.',
+             '\nThe Investment Thesis must also contain, in Persian, a complete trade plan as short bullet lines '
+             '(no tables): entry trigger; stop-loss with its distance in dollars and ATR; first target (close half); '
+             'final target (the LEVELS target); position size as a percent of standard size; move the stop to entry '
+             'after the first target; reward-to-risk; when to cancel the order; early-exit condition; maximum holding '
+             'time; and what to do with no position, an existing Sell, or an existing Buy.']
     for name, interval, count, job in FRAMES:
         try:
             data = candles(symbol, interval, count)
