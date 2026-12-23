@@ -486,6 +486,11 @@ def apply_intraday_patch(extra):
         print(f'intraday patch: prompt modules={len(patched)} {patched[:6]}; schema={schema}')
     return patched, schema
 
+# graph key -> (report field in the final state, Persian label). 'social' is the sentiment analyst.
+ANALYSTS = {'market': ('market_report', 'بازار'), 'social': ('sentiment_report', 'احساسات'),
+            'news': ('news_report', 'خبر'), 'fundamentals': ('fundamentals_report', 'بنیادی')}
+analyst_status = {}  # label -> True when that analyst returned a report
+
 def side_from_decision(decision, text):
     """Map the TradingAgents rating to BUY/SELL/HOLD. Returns (side, resolved).
 
@@ -726,7 +731,7 @@ def main():
         try:
             if INTRADAY_PROMPT:
                 apply_intraday_patch(intraday_text)
-            graph = TradingAgentsGraph(selected_analysts=['market', 'news'], debug=False, config=config)
+            graph = TradingAgentsGraph(selected_analysts=list(ANALYSTS), debug=False, config=config)
             if INTRADAY_PROMPT:
                 apply_intraday_patch(intraday_text)
             run_state, run_decision = call_with_timeout(
@@ -747,6 +752,10 @@ def main():
                     os.environ.pop('OPENAI_API_KEY', None)
                 else:
                     os.environ['OPENAI_API_KEY'] = saved_key
+        for field, name in ANALYSTS.values():
+            text = str(run_state.get(field) or '').strip() if isinstance(run_state, dict) else ''
+            analyst_status[name] = bool(text)
+            print(f'analyst {field}: {len(text)} chars')
         run_text = str(run_state.get('final_trade_decision') or '') if isinstance(run_state, dict) else ''
         run_side, run_resolved = side_from_decision(run_decision, run_text)
         seconds = round(time.monotonic() - attempt_started, 1)
@@ -912,7 +921,7 @@ def main():
         + '\n'.join(engine_lines) + '\n'
         f"🌐 مسیر Claude: {GATEWAY_URLS['anthropic'] or 'api.anthropic.com'}\n"
         f'⌛ کل زمان گردش‌کار تا انتشار: {elapsed} ثانیه\n'
-        '🧩 Agentهای درخواستی از TradingAgents: Market و News\n'
+        '🧩 Agentهای درخواستی از TradingAgents: Market، Sentiment، News و Fundamentals\n'
         f'📨 تحویل اعلان ntfy: {delivered} از {total_parts} پیام\n'
         f' حجم تحلیل: {len(raw_analysis)} بایت در {total_parts} بخش\n'
         f'{BAR}'
