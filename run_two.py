@@ -21,11 +21,6 @@ def rtl(text):
     return '\n'.join(RLM + line if line.strip() else '' for line in text.splitlines())
 
 
-def field(text, name):
-    found = re.findall(r'^\W*' + name + r'\**\s*:\s*\**\s*(.+)$', text, re.I | re.M)
-    return found[-1].strip(' *') if found else 'اعلام نشده'
-
-
 def tidy(text):
     out = []
     for line in text.splitlines():
@@ -116,7 +111,7 @@ def make_card(symbol, levels, why):
     wait = '⏳ ورود فقط وقتی قیمت به محدوده برسد\n' if waiting else ''
     return (f'🚨🔥 سیگنال جدید Infinity 🔥🚨\n{LINE}\n\n💎 نماد: {symbol}\n{side}\n{LINE}\n\n'
             f'🎯 محدودهٔ ورود: {price(low)} تا {price(high)}\n'
-            f'🛑 حد ضرر: {price(stop)}\n✅ حد سود ۱: {price(target)}\n{LINE}\n\n'
+            f'🛑 حد ضرر: {price(stop)}\n✅ حد سود نهایی: {price(target)}\n{LINE}\n\n'
             f'{wait}💹 قیمت لحظهٔ ارسال: {price(live)}\n'
             f'⚖️ ریسک به ریوارد: ۱ به {ratio}\n{risk}\n'
             f'⚠️ این یک تحلیل است و سود قطعی نیست.\n\n{SIGN}')
@@ -141,6 +136,19 @@ def fred_status():
         return f'❌ داده FRED وصل نیست (خطا: {code})'
 
 
+PLAN = re.compile(r'^\W*(?:طرح|برنامه)(?:\u200c?ی)?\s+معامل')
+
+
+def trade_plan(full):
+    """Only the trade-plan section: from its last heading to the end of the text."""
+    lines = tidy('\n'.join(l for l in full.splitlines() if 'LEVELS' not in l.upper())).splitlines()
+    starts = [i for i, line in enumerate(lines) if PLAN.match(line)]
+    if not starts:
+        return ''
+    body = '\n'.join(lines[starts[-1] + 1:])
+    return re.sub(r'^(موتور|رأی موتورها):.*\n?', '', body, flags=re.M).strip()
+
+
 def flush():
     if not pending:
         return True
@@ -150,37 +158,23 @@ def flush():
     symbol = re.search(r'🚨 .*\| (\S+)', head).group(1)
     levels, why = agreed_levels(head, full, symbol)
     card = make_card(symbol, levels, why)
-    flags = re.findall(r'^🔻 (.+?) \(-1\)$', head, re.M)
-    risks = '\n'.join(f'• {flag}' for flag in flags)
-    end = (f'\n{LINE}\n' + (f'🚩 نکات ریسک:\n{risks}\n{LINE}\n' if flags else '')
-           + f'🎯 هدف قیمتی (Price Target): {price(levels[3]) if levels else "—"}'
-           f'\n⏳ افق زمانی (Time Horizon): {field(full, "Time Horizon")}\n\n{SIGN}')
-    top = f'📊 تحلیل سیگنال | {symbol}\n{LINE}\n'
-    if not levels:
-        top += f'⏸ سیگنال ارسال نشد: {why}\n'
-    else:
-        low, high, stop, target, _, sell, _, weak = levels
-        top += (f'📍 سطوح سیگنال: {"فروش" if sell else "خرید"} | ورود {price(low)} تا {price(high)}'
-                f' | ضرر {price(stop)} | سود {price(target)}\n')
-        if weak:
-            top += '⚠️ ستاپ ضعیف است؛ اگر عددهای متن زیر فرق دارند، سطوح بالا ملاک است.\n'
-    top += fred_status() + '\n'
-    text = tidy('\n'.join(l for l in full.splitlines() if 'LEVELS' not in l.upper()))
     print(head)
-    print(text)
-    text = re.sub(r'^(موتور|رأی موتورها):.*\n?', '', text, flags=re.M).strip()
-    for emoji, label in (('🧭', 'رتبه'), ('📌', 'جمع‌بندی'), ('🔍', 'دلایل و توضیحات')):
-        text = text.replace('▪️ ' + label + ':', emoji + ' ' + label + ':')
-    for en, fa in (('Sell', 'فروش'), ('Buy', 'خرید'), ('Hold', 'صبر')):
-        text = re.sub(r'(رتبه:\s*)' + en + r'\b', r'\g<1>' + fa, text, flags=re.I)
-    parts = split_message(top + text + end)
+    print(full)
+    print(fred_status())
+    plan = trade_plan(full)
+    parts = []
+    if levels and plan:
+        note = '⚠️ اگر عددهای طرح با کارت فرق دارند، کارت ملاک است.\n' if levels[-1] else ''
+        parts = split_message(f'🗺 طرح معامله | {symbol}\n{LINE}\n{note}{plan}\n\n{SIGN}')
+    elif levels:
+        print('trade plan heading not found')
     priority = pending['priority']
     pending.clear()
     first = send(f'♾ Infinity | {symbol}', rtl(card), priority, '')
     sent = [first]
     for number, part in enumerate(parts, 1):
         label = f' ({number}/{len(parts)})' if len(parts) > 1 else ''
-        sent.append(send(f'📊 تحلیل{label} | {symbol}', rtl(part), 'default', ''))
+        sent.append(send(f'🗺 طرح معامله{label} | {symbol}', rtl(part), 'default', ''))
     return all(sent)
 
 
@@ -246,7 +240,8 @@ def intraday_instruction(symbol, timeframe, quote):
              '(no tables): entry trigger; stop-loss with its distance in dollars and ATR; first target (close half); '
              'final target (the LEVELS target); position size as a percent of standard size; move the stop to entry '
              'after the first target; reward-to-risk; when to cancel the order; early-exit condition; maximum holding '
-             'time; and what to do with no position, an existing Sell, or an existing Buy.']
+             'time; and what to do with no position, an existing Sell, or an existing Buy. Put this plan last in the '
+             'Investment Thesis, under a heading line that is exactly «طرح معامله», with nothing after it.']
     for name, interval, count, job in FRAMES:
         try:
             data = candles(symbol, interval, count)
