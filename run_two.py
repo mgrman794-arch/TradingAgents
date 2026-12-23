@@ -149,6 +149,29 @@ def trade_plan(full):
     return re.sub(r'^(موتور|رأی موتورها):.*\n?', '', body, flags=re.M).strip()
 
 
+PLAN_ICONS = (  # first match wins, so the longer phrases come first
+    ('لغو', '🚫'), ('خروج', '🚪'), ('بدون', '👀'), ('فروش', '🔴'), ('خرید', '🟢'),
+    ('پس از', '🔒'), ('تریگر', '🎯'), ('حد ضرر', '🛑'), ('هدف اول', '🥇'), ('هدف نهایی', '🏁'),
+    ('اندازه', '📦'), ('ریسک', '⚖️'), ('نگهداری', '⏰'),
+)
+
+
+def pretty_plan(plan):
+    """One emoji per item and a blank line between items."""
+    out = []
+    for line in plan.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith('•'):
+            text = line.lstrip('• ').strip()
+            label = text.split(':', 1)[0]
+            icon = next((icon for key, icon in PLAN_ICONS if key in label), '🔹')
+            line = f'{icon} {text}'
+        out.append(line)
+    return '\n\n'.join(out)
+
+
 def flush():
     if not pending:
         return True
@@ -165,7 +188,7 @@ def flush():
     parts = []
     if levels and plan:
         note = '⚠️ اگر عددهای طرح با کارت فرق دارند، کارت ملاک است.\n' if levels[-1] else ''
-        parts = split_message(f'🗺 طرح معامله | {symbol}\n{LINE}\n{note}{plan}\n\n{SIGN}')
+        parts = split_message(f'{LINE}\n{note}{pretty_plan(plan)}\n\n{LINE}\n{SIGN}')
     elif levels:
         print('trade plan heading not found')
     priority = pending['priority']
