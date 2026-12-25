@@ -104,7 +104,7 @@ jobs:
           NTFY_SERVER: ${{ vars.NTFY_SERVER }}
           TA_PLAN: ${{ github.event.inputs.plan || 'NORMAL' }}
 
-          # NORMAL tests gpt-5-nano only; VIP tests Sonnet 5.6 and Haiku 5.5
+          # model routing (cheap defaults for both plans)
           TA_CLAUDE_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_ANTHROPIC_DEEP || vars.TA_CLAUDE_HAIKU_55_MODEL || 'claude-haiku-5-5')) || 'claude-haiku-5-5' }}
           TA_CLAUDE_QUICK_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_ANTHROPIC_QUICK || vars.TA_CLAUDE_HAIKU_55_MODEL || 'claude-haiku-5-5')) || 'claude-haiku-5-5' }}
           TA_GROK_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_XAI_DEEP || vars.TA_GROK_4_MODEL || vars.TA_GROK_41_MODEL || 'grok-4')) || (vars.TA_MODEL_NORMAL_XAI_DEEP || vars.TA_GROK_4_MODEL || vars.TA_GROK_41_MODEL || 'grok-4') }}
@@ -173,7 +173,8 @@ jobs:
           TA_ENGINE_WORKERS: "2"
           # a failing engine no longer stops the whole signal
           TA_REQUIRE_ALL_ENGINES: "0"
-          TA_RUN_ALL: "1"
+          # stop at the first successful engine: never run a second full analysis
+          TA_RUN_ALL: "0"
 
           # X context optional (won't fail when token missing)
           TA_ENABLE_X_CONTEXT: "1"
@@ -204,7 +205,6 @@ jobs:
           TA_MODEL_VIP_OPENAI_DEEP: ${{ vars.TA_MODEL_VIP_OPENAI_DEEP || 'gpt-5-mini' }}
           TA_MODEL_VIP_OPENAI_QUICK: ${{ vars.TA_MODEL_VIP_OPENAI_QUICK || 'gpt-5-mini' }}
 
-          # NORMAL = OpenAI gpt-5-nano only; VIP = Claude Sonnet 5.6 (deep) + Haiku 5.5 (quick), set in vip.py
           TA_CLAUDE_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_ANTHROPIC_DEEP || vars.TA_CLAUDE_HAIKU_55_MODEL || 'claude-haiku-5-5')) || 'claude-haiku-5-5' }}
           TA_CLAUDE_QUICK_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_ANTHROPIC_QUICK || vars.TA_CLAUDE_HAIKU_55_MODEL || 'claude-haiku-5-5')) || 'claude-haiku-5-5' }}
           TA_GROK_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_XAI_DEEP || vars.TA_GROK_4_MODEL || vars.TA_GROK_41_MODEL || 'grok-4')) || (vars.TA_MODEL_NORMAL_XAI_DEEP || vars.TA_GROK_4_MODEL || vars.TA_GROK_41_MODEL || 'grok-4') }}
