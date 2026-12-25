@@ -12,6 +12,8 @@ import traceback
 # a slow gateway run must not be killed at 600 s (it was, with no signal)
 os.environ.setdefault('TA_ENGINE_TIMEOUT_SEC', '1500')
 os.environ.setdefault('TA_MAX_TOTAL_RUN_SEC', '3600')
+# stop at the first successful engine: never run a second full analysis
+os.environ['TA_RUN_ALL'] = '0'
 
 SONNET = 'claude-sonnet-5-6'
 HAIKU = 'claude-haiku-5-5'
@@ -39,12 +41,18 @@ def name(model):
 def track_openai():
     """Record OpenAI calls in the same list as the Claude calls (cost report and engine names)."""
     try:
-        from tradingagents.llm_clients.openai_client import NormalizedChatOpenAI as chat
+        import tradingagents.llm_clients.openai_client as mod
     except ImportError:
         return
-    if getattr(chat, '_tracks_usage', False):
+    for attr in dir(mod):
+        cls = getattr(mod, attr)  # the OpenAI-compatible client class (name may vary by version)
+        if isinstance(cls, type) and hasattr(cls, 'invoke') and hasattr(cls, 'model_name'):
+            break
+    else:
         return
-    original = chat.invoke
+    if getattr(cls, '_tracks_usage', False):
+        return
+    original = cls.invoke
 
     def invoke(self, *args, **kwargs):
         message = original(self, *args, **kwargs)
@@ -53,8 +61,8 @@ def track_openai():
                               meta.get('output_tokens', 0), 0, 0))
         return message
 
-    chat.invoke = invoke
-    chat._tracks_usage = True
+    cls.invoke = invoke
+    cls._tracks_usage = True
 
 
 make_card = run_two.make_card
@@ -77,7 +85,6 @@ run_two.PRICES_TOMAN.setdefault(NANO, (15_893, 127_140))  # 0.05 / 0.40 USD per 
 rows = {row[0]: row for row in rs.PROVIDERS}
 if VIP:
     rs.PROVIDERS = (rows['anthropic'],)
-    rs.ENGINE_NAMES['anthropic'] = 'Claude Sonnet 5.6 + Haiku 5.5'
 else:
     rs.PROVIDERS = (rows['openai'],)
 track_openai()  # NORMAL only: the OpenAI client is imported when the graph is built
