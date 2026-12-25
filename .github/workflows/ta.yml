@@ -46,6 +46,7 @@ jobs:
         if: ${{ github.event.inputs.mode == 'run' && github.event.inputs.asset != 'ALL' }}
         env:
           TA_ASSET: ${{ github.event.inputs.asset || 'GOLD' }}
+          TA_HOLIDAY_CRYPTO: ${{ vars.TA_HOLIDAY_CRYPTO || 'BTC' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           NTFY_SERVER: ${{ vars.NTFY_SERVER }}
@@ -54,19 +55,23 @@ jobs:
           import os
           from market_hours import forex_session
           asset = os.environ.get('TA_ASSET', 'GOLD').upper()
-          gated = {'GOLD', 'XAUT', 'GBPUSD', 'EURUSD'} - {'XAUT'}
-          if asset not in gated:
-              is_open, msg = True, ''
-          else:
+          gated = {'GOLD', 'GBPUSD', 'EURUSD'}
+          out_asset, is_open, msg = asset, True, ''
+          if asset in gated:
               is_open, msg = forex_session()
+              if not is_open:
+                  # forex holiday: never stop the bot, switch to crypto instead
+                  out_asset = os.environ.get('TA_HOLIDAY_CRYPTO', 'BTC').upper()
+                  print('CLOSED ' + asset + ': ' + msg)
+                  print('SWITCH to ' + out_asset + ' (crypto)')
+                  from run_signal import notify
+                  notify('🔁 فارکس تعطیل است | به‌جای توقف، سیگنال ' + out_asset,
+                         msg + '\nربات متوقف نمی‌شود و روی ' + out_asset + ' (کریپتو) تحلیل می‌زند.',
+                         'default', 'hourglass')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
-              out.write('open=' + ('true' if is_open else 'false') + '\n')
-          print(('OPEN ' if is_open else 'CLOSED ') + asset + ': ' + msg)
-          if not is_open:
-              from run_signal import notify
-              notify('⏸ بازار بسته است | ' + asset,
-                     msg + '\nتحلیل اجرا نشد و هیچ مدلی صدا زده نشد؛ توکنی مصرف نشد.',
-                     'default', 'hourglass')
+              out.write('open=' + ('true' if is_open or out_asset != asset else 'false') + '\n')
+              out.write('asset=' + out_asset + '\n')
+          print('ASSET ' + out_asset + (' OPEN' if is_open else ' (switched from closed ' + asset + ')'))
           EOF
 
       - name: Install dependencies
@@ -142,7 +147,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           NTFY_SERVER: ${{ vars.NTFY_SERVER }}
-          TA_ASSET: ${{ github.event.inputs.asset || 'GOLD' }}
+          TA_ASSET: ${{ steps.gate.outputs.asset || github.event.inputs.asset || 'GOLD' }}
 
           # plan and timeframe
           TA_PLAN: ${{ github.event.inputs.plan || 'NORMAL' }}
@@ -208,7 +213,7 @@ jobs:
           # NORMAL = Claude Haiku 5.5 only; VIP = Claude Sonnet 5.6 (deep) + Haiku 5.5 (quick), set in vip.py
           TA_CLAUDE_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_ANTHROPIC_DEEP || vars.TA_CLAUDE_HAIKU_55_MODEL || 'claude-haiku-5-5')) || 'claude-haiku-5-5' }}
           TA_CLAUDE_QUICK_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_ANTHROPIC_QUICK || vars.TA_CLAUDE_HAIKU_55_MODEL || 'claude-haiku-5-5')) || 'claude-haiku-5-5' }}
-          TA_GROK_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_XAI_DEEP || vars.TA_GROK_4_MODEL || vars.TA_GROK_41_MODEL || 'grok-4')) || (vars.TA_MODEL_NORMAL_XAI_DEEP || vars.TA_GROK_4_MODEL || vars.TA_GROK_41_MODEL || 'grok-4') }}
+          TA_GROK_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_XAI_DEEP || vars.TA_GROK_4_MODEL || vars.TA_GROK_41_MODEL || 'grok-4')) || (vars.TA_MODEL_NORMAL_XAI_DEEP || vars.TA_GROK_4_MODEL || vars.TA_GEMINI_31_MODEL || 'grok-4') }}
           TA_GEMINI_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_GOOGLE_DEEP || vars.TA_GEMINI_31_MODEL || vars.TA_GEMINI_32_MODEL || 'gemini-3-flash-preview')) || (vars.TA_MODEL_NORMAL_GOOGLE_DEEP || vars.TA_GEMINI_31_MODEL || vars.TA_GEMINI_32_MODEL || 'gemini-3-flash-preview') }}
           TA_GEMINI_QUICK_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_GOOGLE_QUICK || vars.TA_GEMINI_31_MODEL || vars.TA_GEMINI_32_MODEL || 'gemini-3-flash-preview')) || (vars.TA_MODEL_NORMAL_GOOGLE_QUICK || vars.TA_GEMINI_31_MODEL || vars.TA_GEMINI_32_MODEL || 'gemini-3-flash-preview') }}
           TA_OPENAI_MODEL: gpt-5-mini
