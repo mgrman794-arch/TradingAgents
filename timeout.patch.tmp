@@ -1,4 +1,0 @@
-          # a slow Anthropic/gateway run must not be killed at 600 s (it was, with no signal)
-          TA_ENGINE_TIMEOUT_SEC: "1500"
-          TA_MAX_TOTAL_RUN_SEC: "3600"
-          TA_AUTO_TUNE_COSTS: "1"
