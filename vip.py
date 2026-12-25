@@ -8,6 +8,11 @@ import os
 import sys
 import traceback
 
+# A Claude run (4 analysts, 5 timeframes) can take more than the old 600 s; it was being killed
+# mid-way, after the tokens were already paid for, so no signal came out. Set before run_signal reads it.
+os.environ.setdefault('TA_ENGINE_TIMEOUT_SEC', '1500')
+os.environ.setdefault('TA_MAX_TOTAL_RUN_SEC', '3600')
+
 SOL = 'gpt-6.2-sol'
 SONNET = 'claude-sonnet-5-6'
 NAMES = {SONNET: 'Claude Sonnet 5.6', 'claude-haiku-5-5': 'Claude Haiku 5.5', SOL: 'GPT-6.2 Sol'}
