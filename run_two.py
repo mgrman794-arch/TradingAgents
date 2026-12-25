@@ -55,10 +55,12 @@ LEVELS = re.compile(r'LEVELS\W*entry\s*=\s*' + NUM + r'\s*(?:-|–|—|to|تا)\
 
 
 def agreed_levels(head, full, symbol):
-    """Always returns a direction and levels when there is a fresh live price.
+    """Direction and levels, exactly the same numbers as the signal message (run_signal).
 
-    Models' own levels are used when they are coherent; otherwise levels come from 15M ATR
-    and the card says the setup is weak. Without a live price nothing is published.
+    Levels always come from the live quote and the 30M ATR:
+    entry = live price, zone = entry +- 0.25 ATR, stop = 1 ATR, TP1 = 1.5R, TP2 = 2.5R.
+    The model's own numbers in the text are ignored, so the card and the log never disagree.
+    Without a live price nothing is published.
     """
     try:
         quote = rs.first_quote([symbol], '30m')[1]
@@ -69,47 +71,31 @@ def agreed_levels(head, full, symbol):
         print(f'live quote failed: {exc}')
         return None, 'قیمت لحظه‌ای در دسترس نیست'
     rated = 'SELL' if '(SELL)' in head else 'BUY' if '(BUY)' in head else None
-    found = LEVELS.findall(full.translate(DIGITS))
-    if found:
-        first, second, stop, target = map(float, found[-1])
-        low, high = sorted((first, second))
-        sell = rated == 'SELL' if rated else target < stop
-        mid = (low + high) / 2
-        live = bid if sell else ask
-        ordered = target < low and high < stop if sell else stop < low and high < target
-        alive = target < live < stop if sell else stop < live < target
-        near = abs(live - mid) <= abs(mid - stop)
-        if ordered and alive and near and abs(target - mid) >= abs(mid - stop):
-            waiting = not low <= live <= high
-            return (low, high, stop, target, live, sell, waiting, rated is None), ''
-    bars = rs._get('/' + rs.urlquote(symbol, safe='') + '/ohlc', {'interval': '15m', 'limit': 50}).get('bars') or []
-    bars = sorted((b for b in bars if not b.get('isOpen')), key=lambda b: b['openTime'])[-15:]
-    ranges = [max(float(b['high']), float(a['close'])) - min(float(b['low']), float(a['close']))
-              for a, b in zip(bars, bars[1:])]
-    if not ranges:
-        return None, 'داده‌ی کندل در دسترس نیست'
-    atr = sum(ranges) / len(ranges)
     if rated:
         sell = rated == 'SELL'
     else:
+        bars = rs._get('/' + rs.urlquote(symbol, safe='') + '/ohlc', {'interval': '15m', 'limit': 50}).get('bars') or []
+        bars = sorted((b for b in bars if not b.get('isOpen')), key=lambda b: b['openTime'])[-15:]
+        if not bars:
+            return None, 'داده‌ی کندل در دسترس نیست'
         sell = float(bars[-1]['close']) < sum(float(b['close']) for b in bars) / len(bars)
-    live = bid if sell else ask
-    way = -1 if sell else 1
-    return (live - atr / 4, live + atr / 4, live - way * atr, live + way * 1.5 * atr,
-            live, sell, False, True), ''
-
-
-FIRST_TARGET = re.compile(r'^\W*(?:هدف|حد سود)\s*(?:ی\s*)?اول[^:\n]{0,40}:\D{0,30}?' + NUM, re.M)
+    entry = bid if sell else ask
+    atr = float(quote['atr'])
+    risk = max(atr, entry * 0.0005)
+    half = atr * rs.ZONE_ATR_FRACTION
+    low, high = entry - half, entry + half
+    stop = entry + risk if sell else entry - risk
+    target = entry - 2.5 * risk if sell else entry + 2.5 * risk
+    return (low, high, stop, target, entry, sell, False, rated is None), ''
 
 
 def first_target(plan, levels):
-    """First target written in the trade plan, so the card and the plan show the same number."""
-    found = FIRST_TARGET.search(plan.translate(DIGITS).replace('**', ''))
-    if not found or not levels:
+    """TP1 = 1.5R from the same levels as the signal message."""
+    if not levels:
         return None
-    low, high, _, target, _, sell, _, _ = levels
-    value = float(found.group(1))
-    return value if (target < value < low if sell else high < value < target) else None
+    _, _, stop, _, live, sell, _, _ = levels
+    risk = abs(stop - live)
+    return live - 1.5 * risk if sell else live + 1.5 * risk
 
 
 def make_card(symbol, levels, why, first=None):
@@ -258,12 +244,10 @@ def flush():
     if warning:
         card = f'{warning}\n{LINE}\n{card}'
     print(news)
-    print(head)
-    print(full)
     print(fred_status())
     sections = []
     if levels and plan:
-        note = '⚠️ اگر عددهای طرح با کارت فرق دارند، کارت ملاک است.\n' if levels[-1] else ''
+        note = '⚠️ اگر عددهای طرح با کارت فرق دارند، کارت ملاک است.\n'
         sections.append(note + pretty_plan(plan))
     elif levels:
         print('trade plan heading not found')
@@ -357,7 +341,8 @@ def skip_failing_structured_call():
 
 # 1xAi list prices in toman per million tokens (input, output), read 2026-12-23.
 # Update them when the gateway changes its prices; the report is an estimate.
-PRICES_TOMAN = {'claude-sonnet-5-6': (586_800, 2_934_000), 'claude-haiku-5-5': (29_340, 146_700)}
+PRICES_TOMAN = {'claude-sonnet-5-6': (586_800, 2_934_000), 'claude-haiku-5-5': (29_340, 146_700),
+                'gpt-5-nano': (15_893, 127_140)}
 usage = []  # one (model, input, output, cache read, cache write) per Claude call; append is thread-safe
 
 
