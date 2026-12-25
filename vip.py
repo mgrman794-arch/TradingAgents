@@ -1,28 +1,32 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Entry point for both plans: run_two, plus the VIP model mix and engine names on ntfy.
+"""Entry point for both plans: run_two, plus plan model routing and engine names on ntfy.
 
-VIP = same protocol as NORMAL; deep tier GPT-6.2 Sol, quick tier Claude Sonnet 5.6.
+NORMAL: OpenAI gpt-5-nano only.
+VIP: Claude Sonnet 5.6 (deep) + Claude Haiku 5.5 (quick).
 """
 import os
 import sys
 import traceback
 
-# A Claude run (4 analysts, 5 timeframes) can take more than the old 600 s; it was being killed
-# mid-way, after the tokens were already paid for, so no signal came out. Set before run_signal reads it.
+# a slow gateway run must not be killed at 600 s (it was, with no signal)
 os.environ.setdefault('TA_ENGINE_TIMEOUT_SEC', '1500')
 os.environ.setdefault('TA_MAX_TOTAL_RUN_SEC', '3600')
 
-SOL = 'gpt-6.2-sol'
 SONNET = 'claude-sonnet-5-6'
-NAMES = {SONNET: 'Claude Sonnet 5.6', 'claude-haiku-5-5': 'Claude Haiku 5.5', SOL: 'GPT-6.2 Sol'}
+HAIKU = 'claude-haiku-5-5'
+NANO = 'gpt-5-nano'
+NAMES = {SONNET: 'Claude Sonnet 5.6', HAIKU: 'Claude Haiku 5.5', NANO: 'GPT-5 nano'}
 VIP = (os.getenv('TA_PLAN') or '').strip().upper() == 'VIP'
 
 if VIP:  # set before run_signal reads them
-    os.environ.update(TA_CLAUDE_MODEL=SONNET, TA_CLAUDE_QUICK_MODEL=SONNET,
-                      TA_OPENAI_MODEL=SOL, TA_OPENAI_QUICK_MODEL=SOL)
-    if (os.getenv('OPENAI_API_KEY') or '').startswith('1xai-') and not (os.getenv('ONE_XAI_BASE_URL') or '').strip():
-        os.environ['ONE_XAI_BASE_URL'] = os.environ['OPENAI_BASE_URL'] = 'https://1xai.ir/v1'
+    os.environ.update(TA_CLAUDE_MODEL=SONNET, TA_CLAUDE_QUICK_MODEL=HAIKU)
+else:  # NORMAL: gpt-5-nano for both tiers
+    os.environ.update(TA_OPENAI_MODEL=NANO, TA_OPENAI_QUICK_MODEL=NANO)
+
+# the 1xAi OpenAI key needs the gateway base URL
+if (os.getenv('OPENAI_API_KEY') or '').startswith('1xai-') and not (os.getenv('ONE_XAI_BASE_URL') or '').strip():
+    os.environ['ONE_XAI_BASE_URL'] = os.environ['OPENAI_BASE_URL'] = 'https://1xai.ir/v1'
 
 import run_signal as rs
 import run_two
@@ -33,10 +37,12 @@ def name(model):
 
 
 def track_openai():
-    """Record Sol calls in the same list as the Claude calls."""
+    """Record OpenAI calls in the same list as the Claude calls (cost report and engine names)."""
     try:
         from tradingagents.llm_clients.openai_client import NormalizedChatOpenAI as chat
     except ImportError:
+        return
+    if getattr(chat, '_tracks_usage', False):
         return
     original = chat.invoke
 
@@ -48,23 +54,7 @@ def track_openai():
         return message
 
     chat.invoke = invoke
-
-
-def mix_models():
-    """Move the deep tier of the graph to Sol; the quick tier stays on Claude."""
-    try:
-        from tradingagents.graph.trading_graph import TradingAgentsGraph as graph
-    except ImportError:
-        return  # engines_test installs no packages
-    original = graph.__init__
-
-    def init(self, *args, **kwargs):
-        kwargs['config'] = dict(kwargs['config'], deep_think_provider='openai', deep_think_llm=SOL,
-                                deep_think_backend_url=rs.GATEWAY_URLS.get('openai') or None)
-        print(f"VIP models: deep={SOL} quick={kwargs['config']['quick_think_llm']}")
-        original(self, *args, **kwargs)
-
-    graph.__init__ = init
+    chat._tracks_usage = True
 
 
 make_card = run_two.make_card
@@ -82,32 +72,31 @@ def card_with_engines(*args, **kwargs):
 
 run_two.make_card = card_with_engines
 run_two.cost_report = lambda: cost_report().replace('\nℹ️ فقط تماس‌های Claude حساب شده است.', '')
+run_two.PRICES_TOMAN.setdefault(NANO, (15_893, 127_140))  # 0.05 / 0.40 USD per M, 30% markup
 
+rows = {row[0]: row for row in rs.PROVIDERS}
 if VIP:
-    rows = {row[0]: row for row in rs.PROVIDERS}
-    test = '--test-engines' in sys.argv
-    rs.PROVIDERS = (rows['anthropic'], rows['openai']) if test else (rows['anthropic'],)
-    if not test:
-        rs.ENGINE_NAMES['anthropic'] = 'Claude Sonnet 5.6 + GPT-6.2 Sol'
-        track_openai()
-        mix_models()
-    probe = rs.probe_request
+    rs.PROVIDERS = (rows['anthropic'],)
+    rs.ENGINE_NAMES['anthropic'] = 'Claude Sonnet 5.6 + Haiku 5.5'
+else:
+    rs.PROVIDERS = (rows['openai'],)
+track_openai()  # NORMAL only: the OpenAI client is imported when the graph is built
 
-    def probe_request(provider, key, model):
-        url, headers, body = probe(provider, key, model)
-        if provider == 'openai':
-            body['max_completion_tokens'] = 2000  # reasoning models need room to answer
-        return url, headers, body
+probe = rs.probe_request
 
-    rs.probe_request = probe_request
 
+def probe_request(provider, key, model):
+    url, headers, body = probe(provider, key, model)
+    if provider == 'openai':
+        body['max_completion_tokens'] = 2000  # reasoning models need room to answer
+    return url, headers, body
+
+
+rs.probe_request = probe_request
 rs.__file__ = __file__  # ALL mode starts child processes from this file
 
 
 def main():
-    if VIP and '--test-engines' not in sys.argv and not rs.env('OPENAI_API_KEY'):
-        rs.notify('🚨 خطای VIP', 'کلید OPENAI_API_KEY به ربات نرسیده؛ هیچ مدلی صدا زده نشد.', 'urgent', 'warning')
-        raise SystemExit(1)
     try:
         try:
             rs.main()
