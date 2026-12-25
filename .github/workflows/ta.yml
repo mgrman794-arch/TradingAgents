@@ -104,8 +104,8 @@ jobs:
           NTFY_SERVER: ${{ vars.NTFY_SERVER }}
           TA_PLAN: ${{ github.event.inputs.plan || 'NORMAL' }}
 
-          # model routing (cheap defaults for both plans)
-          TA_CLAUDE_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_ANTHROPIC_DEEP || vars.TA_CLAUDE_HAIKU_55_MODEL || 'claude-haiku-5-5')) || 'claude-sonnet-5-6' }}
+          # NORMAL tests only Claude Haiku 5.5; VIP tests Sonnet 5.6 and GPT-6.2 Sol
+          TA_CLAUDE_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_ANTHROPIC_DEEP || vars.TA_CLAUDE_HAIKU_55_MODEL || 'claude-haiku-5-5')) || 'claude-haiku-5-5' }}
           TA_CLAUDE_QUICK_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_ANTHROPIC_QUICK || vars.TA_CLAUDE_HAIKU_55_MODEL || 'claude-haiku-5-5')) || 'claude-haiku-5-5' }}
           TA_GROK_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_XAI_DEEP || vars.TA_GROK_4_MODEL || vars.TA_GROK_41_MODEL || 'grok-4')) || (vars.TA_MODEL_NORMAL_XAI_DEEP || vars.TA_GROK_4_MODEL || vars.TA_GROK_41_MODEL || 'grok-4') }}
           TA_GEMINI_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_GOOGLE_DEEP || vars.TA_GEMINI_31_MODEL || vars.TA_GEMINI_32_MODEL || 'gemini-3-flash-preview')) || (vars.TA_MODEL_NORMAL_GOOGLE_DEEP || vars.TA_GEMINI_31_MODEL || vars.TA_GEMINI_32_MODEL || 'gemini-3-flash-preview') }}
@@ -152,6 +152,9 @@ jobs:
           # budget per cycle (toman): VIP up to 150,000 and NORMAL up to 60,000
           TA_MAX_CYCLE_COST_TOMAN_NORMAL: ${{ vars.TA_MAX_CYCLE_COST_TOMAN_NORMAL || '60000' }}
           TA_MAX_CYCLE_COST_TOMAN_VIP: ${{ vars.TA_MAX_CYCLE_COST_TOMAN_VIP || '150000' }}
+          # a slow Anthropic/gateway run must not be killed at 600 s (it was, with no signal)
+          TA_ENGINE_TIMEOUT_SEC: "1500"
+          TA_MAX_TOTAL_RUN_SEC: "3600"
           TA_AUTO_TUNE_COSTS: "1"
           TA_BACKTEST_PASSES_NORMAL: "1"
           TA_BACKTEST_PASSES_VIP: "1"
@@ -183,7 +186,7 @@ jobs:
           TA_ALLOWED_PROVIDERS_VIP: ${{ vars.TA_ALLOWED_PROVIDERS_VIP || 'anthropic,xai,google,openai' }}
 
           # model defaults for both plans
-          TA_MODEL_NORMAL_ANTHROPIC_DEEP: claude-sonnet-5-6
+          TA_MODEL_NORMAL_ANTHROPIC_DEEP: claude-haiku-5-5
           TA_MODEL_NORMAL_ANTHROPIC_QUICK: claude-haiku-5-5
           TA_MODEL_NORMAL_XAI_DEEP: ${{ vars.TA_MODEL_NORMAL_XAI_DEEP || vars.TA_GROK_4_MODEL || vars.TA_GROK_41_MODEL || 'grok-4' }}
           TA_MODEL_NORMAL_XAI_QUICK: ${{ vars.TA_MODEL_NORMAL_XAI_QUICK || vars.TA_GROK_4_MODEL || vars.TA_GROK_41_MODEL || 'grok-4' }}
@@ -201,7 +204,8 @@ jobs:
           TA_MODEL_VIP_OPENAI_DEEP: ${{ vars.TA_MODEL_VIP_OPENAI_DEEP || 'gpt-5-mini' }}
           TA_MODEL_VIP_OPENAI_QUICK: ${{ vars.TA_MODEL_VIP_OPENAI_QUICK || 'gpt-5-mini' }}
 
-          TA_CLAUDE_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_ANTHROPIC_DEEP || vars.TA_CLAUDE_HAIKU_55_MODEL || 'claude-haiku-5-5')) || 'claude-sonnet-5-6' }}
+          # NORMAL = Claude Haiku 5.5 only (Sonnet is off until further notice); VIP = set in vip.py
+          TA_CLAUDE_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_ANTHROPIC_DEEP || vars.TA_CLAUDE_HAIKU_55_MODEL || 'claude-haiku-5-5')) || 'claude-haiku-5-5' }}
           TA_CLAUDE_QUICK_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_ANTHROPIC_QUICK || vars.TA_CLAUDE_HAIKU_55_MODEL || 'claude-haiku-5-5')) || 'claude-haiku-5-5' }}
           TA_GROK_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_XAI_DEEP || vars.TA_GROK_4_MODEL || vars.TA_GROK_41_MODEL || 'grok-4')) || (vars.TA_MODEL_NORMAL_XAI_DEEP || vars.TA_GROK_4_MODEL || vars.TA_GROK_41_MODEL || 'grok-4') }}
           TA_GEMINI_MODEL: ${{ (github.event.inputs.plan == 'VIP' && (vars.TA_MODEL_VIP_GOOGLE_DEEP || vars.TA_GEMINI_31_MODEL || vars.TA_GEMINI_32_MODEL || 'gemini-3-flash-preview')) || (vars.TA_MODEL_NORMAL_GOOGLE_DEEP || vars.TA_GEMINI_31_MODEL || vars.TA_GEMINI_32_MODEL || 'gemini-3-flash-preview') }}
