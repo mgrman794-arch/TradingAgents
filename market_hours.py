@@ -7,10 +7,13 @@
 from __future__ import annotations
 
 import datetime as dt
+import os
 from zoneinfo import ZoneInfo
 
 NY = ZoneInfo('America/New_York')
 TEHRAN = ZoneInfo('Asia/Tehran')
+# stop this many minutes before Friday 17:00 New York so no run starts into the weekly close
+PRE_CLOSE_MIN = int(os.environ.get('TA_PRE_CLOSE_MIN', '5'))
 _FA_DAYS = ['دوشنبه', 'سه‌شنبه', 'چهارشنبه', 'پنجشنبه', 'جمعه', 'شنبه', 'یکشنبه']  # Mon=0 ... Sun=6
 
 
@@ -42,7 +45,8 @@ def _friday_close(now: dt.datetime) -> dt.datetime:
     """Next Friday 17:00 New York (weekly market close)."""
     ny = now.astimezone(NY)
     cand = (ny + dt.timedelta(days=(4 - ny.weekday()) % 7)).replace(hour=17, minute=0, second=0, microsecond=0)
-    return cand if cand > ny else cand + dt.timedelta(days=7)
+    cand = cand if cand > ny else cand + dt.timedelta(days=7)
+    return cand - dt.timedelta(minutes=PRE_CLOSE_MIN)
 
 
 def forex_session(now=None):
@@ -52,11 +56,12 @@ def forex_session(now=None):
     """
     now = now or dt.datetime.now(dt.timezone.utc)
     ny = now.astimezone(NY)
-    weekday, hour = ny.weekday(), ny.hour  # Mon=0 ... Fri=4, Sat=5, Sun=6
+    weekday = ny.weekday()  # Mon=0 ... Fri=4, Sat=5, Sun=6
+    minutes = ny.hour * 60 + ny.minute
     opens = 'بازگشایی: ' + _when(_sunday_open(now)) + '.'
     closes = 'بسته شدن بعدی: ' + _when(_friday_close(now)) + '.'
 
-    if weekday == 5 or (weekday == 4 and hour >= 17) or (weekday == 6 and hour < 17):
+    if weekday == 5 or (weekday == 4 and minutes >= 17 * 60 - PRE_CLOSE_MIN) or (weekday == 6 and minutes < 17 * 60):
         return False, (
             'بازار فارکس و طلا بسته است.\n'
             + _clock_line(now) + '\n' + opens
